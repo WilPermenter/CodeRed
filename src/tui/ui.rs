@@ -212,6 +212,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         usage_spans.push(Span::styled("· ", Style::new().fg(DIM)));
     }
+    if let Some((_, n, branch, policy)) = &app.unpushed {
+        if *n > 0 {
+            usage_spans.push(Span::styled(format!("↑{n} {branch} "), Style::new().fg(Color::Rgb(229, 192, 123)).bold()));
+            usage_spans.push(Span::styled(if policy == "on-approve" { "(auto) · " } else { "(P) · " }, Style::new().fg(DIM)));
+        }
+    }
     let mut right_spans = vec![if app.paused { Span::styled(" ⛔ AGENTS PAUSED (!) ", Style::new().bg(RED).fg(Color::White).bold()) } else { Span::raw("") }];
     right_spans.push(Span::raw(" "));
     right_spans.extend(usage_spans);
@@ -299,7 +305,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
     let keys: &[(&str, &str)] = match app.mode {
         Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("o", "chat"), ("A", "agent"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
-        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("f", "files"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
+        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("f", "files"), ("D", "diff"), ("y", "approve"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
     };
     let mut spans = vec![];
     for (k, d) in keys {
@@ -381,7 +387,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(status_color(&t.status)))
         .title(Span::styled(" ticket ", Style::new().bold()))
-        .title_bottom(Line::styled(" c comment · 1-9 open file · o chat · A agent · K stop · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
+        .title_bottom(Line::styled(" y approve · D diff · c comment · 1-9 open file · o chat · A agent · K stop · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), r);
 }
@@ -471,6 +477,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("c", "comment = message the agent (it resumes with only new comments)"),
         ("o / O", "open the agent's session live, like /resume (O interrupts it)"),
         ("K", "stop this agent now (paused; A resumes)"),
+        ("Review", ""),
+        ("D", "diff: the ticket's commits, or its worktree branch"),
+        ("y", "approve: done + merge worktree branch + wrap up agent"),
+        ("P P", "push this project now (one push for everything approved)"),
         ("! !", "KILL SWITCH: stop all agents + triggers (again to lift)"),
         ("Files & usage", ""),
         ("f", "files mentioned in the ticket → open in $EDITOR (hx)"),

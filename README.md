@@ -74,6 +74,17 @@ comments the agent hasn't seen: never the whole thread, never its own replies. A
 one run. The watcher starts itself in the background when needed (log: `~/.codered/watch.log`).
 Agent permissions come from `cr agents --flags "..."`. The default is `--permission-mode acceptEdits` with Read/Edit/Write/Grep/Glob/Bash.
 
+## Review and pushing
+
+When an agent is done it moves the ticket to Review. On the board:
+- `D` shows the diff: the agent's worktree branch against your checkout, or every commit that mentions the ticket.
+- `y` approves it: marks it done and wraps up the agent. For worktree agents it also merges `cr-12`, removes the worktree and deletes the branch. A merge conflict aborts cleanly and nothing changes.
+- `c` sends it back with feedback instead.
+
+Nothing pushes by itself. Agents can't push: their instructions forbid it and `git push` is blocked in their
+permissions. Approved work piles up locally, and the header shows `↑5 master (P)`. Press `P` twice (or `cr push`) to ship it all
+in one push, so your pipelines run once. To push after every approval in a quiet repo, run `cr push --policy on-approve` there.
+
 ## Kill switch
 
 `K` on a card (or `cr stop 12`) interrupts that agent and pauses it. Comments won't wake it until `A` / `cr resume 12`.

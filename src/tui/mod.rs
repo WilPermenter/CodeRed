@@ -42,6 +42,8 @@ pub enum External {
     Chat(i64, bool),
     Open(FileRef, Option<PathBuf>),
     EditText,
+    Diff(std::process::Command),
+    Push(String),
 }
 
 pub struct App {
@@ -73,6 +75,9 @@ pub struct App {
     pub usage: Option<(Vec<Meter>, i64)>,
     pub paused: bool,
     kill_armed: Option<Instant>,
+    push_armed: Option<Instant>,
+    /// Unpushed commits for the project in focus: (project, count, branch, policy)
+    pub unpushed: Option<(String, usize, String, String)>,
     dv: i64,
     last_slow: Instant,
 }
@@ -142,6 +147,8 @@ impl App {
             usage: None,
             paused: false,
             kill_armed: None,
+            push_armed: None,
+            unpushed: None,
             dv,
             last_slow: Instant::now(),
         };
@@ -199,6 +206,16 @@ impl App {
         self.paused = crate::agent::paused(&self.db);
         usage::refresh_in_background(&self.db);
         self.usage = usage::cached(&self.db);
+        self.unpushed = self.focus_project().and_then(|p| {
+            let repo = self.db.project_path(&p).ok()??;
+            let (n, branch) = crate::ship::unpushed(&repo)?;
+            Some((p.clone(), n, branch, crate::ship::policy(&self.db, &p)))
+        });
+    }
+
+    /// Project the header talks about: the filtered one, else the selected card's.
+    fn focus_project(&self) -> Option<String> {
+        self.project.clone().or_else(|| self.selected().map(|t| t.project.clone()))
     }
 
     /// Run something that owns the terminal (claude chat, editor). The board is suspended.
@@ -211,6 +228,22 @@ impl App {
             External::Open(f, base) => {
                 refs::open(&f, base.as_deref())?;
                 Ok(None)
+            }
+            External::Diff(mut cmd) => {
+                cmd.status()?;
+                Ok(None)
+            }
+            External::Push(project) => {
+                let repo = self.db.project_path(&project)?.ok_or_else(|| anyhow::anyhow!("no folder on record for {project}"))?;
+                println!("\n▲ Code Red: pushing {project}…\n");
+                let r = crate::ship::push(&repo);
+                match &r {
+                    Ok(m) => println!("\n{m}"),
+                    Err(e) => println!("\n{e:#}"),
+                }
+                println!("press Enter to go back to the board");
+                let _ = std::io::stdin().read_line(&mut String::new());
+                Ok(Some(r?))
             }
             External::EditText => {
                 let dir = Db::home().join("tmp");
@@ -425,6 +458,9 @@ impl App {
             KeyCode::Char('K') => self.stop_selected()?,
             KeyCode::Char('!') => self.kill_switch()?,
             KeyCode::Char('f') => self.pick_files()?,
+            KeyCode::Char('D') => self.diff_selected(),
+            KeyCode::Char('y') => self.approve_selected()?,
+            KeyCode::Char('P') => self.push_focus(),
             KeyCode::Char('a') | KeyCode::Char('n') => self.begin_input(InputKind::Add),
             KeyCode::Char('c') if self.selected().is_some() => self.begin_input(InputKind::Comment),
             KeyCode::Char('b') if self.selected().is_some() => self.begin_input(InputKind::Block),
@@ -472,6 +508,8 @@ impl App {
             KeyCode::Char('A') => self.assign_selected(false)?,
             KeyCode::Char('K') => self.stop_selected()?,
             KeyCode::Char('f') => self.pick_files()?,
+            KeyCode::Char('D') => self.diff_selected(),
+            KeyCode::Char('y') => self.approve_selected()?,
             KeyCode::Char(c @ '1'..='9') => self.open_file(c as usize - '1' as usize),
             KeyCode::Char('s') => self.start_selected()?,
             KeyCode::Char('d') => self.set_selected_status("done")?,
@@ -625,6 +663,48 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    // ----- review & push -----
+
+    fn diff_selected(&mut self) {
+        let Some(t) = self.selected().cloned() else { return };
+        match crate::ship::diff_command(&self.db, &t) {
+            Ok(cmd) => self.pending = Some(External::Diff(cmd)),
+            Err(e) => self.err(e),
+        }
+    }
+
+    fn approve_selected(&mut self) -> Result<()> {
+        let Some(t) = self.selected().cloned() else { return Ok(()) };
+        if crate::ship::policy(&self.db, &t.project) == "on-approve" {
+            // Pushing may prompt for credentials: do it with the real terminal.
+            match crate::ship::approve(&self.db, t.id, &self.me, None) {
+                Ok(m) => {
+                    self.reload()?;
+                    self.say(m);
+                }
+                Err(e) => self.err(e),
+            }
+            return Ok(());
+        }
+        self.act(t.id, |db, me| crate::ship::approve(db, t.id, me, None))
+    }
+
+    fn push_focus(&mut self) {
+        let Some(project) = self.focus_project() else {
+            self.err(anyhow::anyhow!("pick a project (p) or a card first"));
+            return;
+        };
+        let n = self.unpushed.as_ref().filter(|u| u.0 == project).map(|u| u.1).unwrap_or(0);
+        let armed = self.push_armed.map_or(false, |at| at.elapsed() < Duration::from_secs(3));
+        if !armed {
+            self.push_armed = Some(Instant::now());
+            self.flash = Some((format!("press P again to push {n} commit(s) in {project}"), Instant::now(), true));
+            return;
+        }
+        self.push_armed = None;
+        self.pending = Some(External::Push(project));
     }
 
     // ----- kill switch -----

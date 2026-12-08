@@ -18,7 +18,7 @@ The ticket was just moved to review. Your identity is $CR_AGENT; Code Red's `cr`
 6. Post the review as one comment: `cr comment {id} -` with the text on stdin. First line: PASS or CHANGES NEEDED. Then specifics with file:line references.
 7. If PASS run `cr done {id}`. If changes are needed run `cr mv {id} todo`.";
 
-pub const REVIEW_COMMAND: &str = "claude -p \"$CR_PROMPT\" --allowedTools \"Read,Grep,Glob,Bash\"";
+pub const REVIEW_COMMAND: &str = "claude -p \"$CR_PROMPT\" --allowedTools \"Read,Grep,Glob,Bash\" --disallowedTools \"Bash(git push:*)\"";
 
 pub fn render_prompt(tpl: &str, t: &Task) -> String {
     tpl.replace("{id}", &t.id.to_string())

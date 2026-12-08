@@ -4,6 +4,7 @@ mod db;
 mod fmt;
 mod git;
 mod refs;
+mod ship;
 mod usage;
 mod tui;
 mod watch;
@@ -261,6 +262,20 @@ enum Cmd {
     Ask { id: String, text: Vec<String> },
     /// (agents) Ask the human to open an interactive chat, then end your run
     ChatRequest { id: String, text: Vec<String> },
+    /// Show a ticket's changes (worktree branch, or commits mentioning it) in your pager
+    Diff { id: String },
+    /// Approve: mark done, merge the agent's worktree branch if any, wrap up the agent
+    Approve {
+        id: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Push this project's branch now (everything approved goes in one push)
+    Push {
+        /// Set when pushing happens for this project: manual (default) or on-approve
+        #[arg(long)]
+        policy: Option<String>,
+    },
     /// Files mentioned in a ticket (body, comments, linked commits)
     Files { id: String },
     /// Open a file mentioned in a ticket in your editor ($CR_EDITOR / $EDITOR / hx)
@@ -758,6 +773,21 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             }
             (None, false) => bail!("give a ticket id, or --all to lift the kill switch"),
         },
+        Cmd::Diff { id } => {
+            let t = db.get_task(parse_id(&id)?)?;
+            ship::diff_command(db, &t)?.status()?;
+        }
+        Cmd::Approve { id, message } => println!("{}", ship::approve(db, parse_id(&id)?, me, message.as_deref())?),
+        Cmd::Push { policy } => {
+            let project = ctx.require_project()?;
+            if let Some(p) = policy {
+                ship::set_policy(db, &project, &p)?;
+                println!("{project}: push {}", if p == "manual" { "only when you run `cr push` (or P on the board)" } else { "right after each approval" });
+            } else {
+                let repo = db.project_path(&project)?.ok_or_else(|| anyhow!("no folder on record for {project}"))?;
+                println!("{}", ship::push(&repo)?);
+            }
+        }
         Cmd::Files { id } => {
             let t = db.get_task(parse_id(&id)?)?;
             let files = refs::find(db, &t, &db.comments(t.id)?, &db.links(t.id)?);
@@ -1133,6 +1163,7 @@ All my work is tracked in **Code Red**, a local ticket system driven by the `cr`
 - Leave decisions, findings and dead ends as `cr comment <id> "..."`. Future agents read those.
 - Before fixing a bug, `cr search "<words>"` to find related past tickets, then comment on the old ticket.
 - "Hand CR-12 to an agent" → `cr assign 12` (add `-w` for its own git worktree, `-m "..."` for instructions). It runs detached; comments steer it, `cr chat 12` opens its session live.
+- Never `git push` unless the human explicitly asks: they review and push in batches (CI pipelines).
 - Never work a ticket someone else has claimed. Don't mark tickets done unless the work is actually finished.
 "#;
 

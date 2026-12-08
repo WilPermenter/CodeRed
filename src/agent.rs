@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub const DEFAULT_FLAGS: &str = "--permission-mode acceptEdits --allowedTools \"Read,Edit,Write,Grep,Glob,Bash\"";
+pub const DEFAULT_FLAGS: &str = "--permission-mode acceptEdits --allowedTools \"Read,Edit,Write,Grep,Glob,Bash\" --disallowedTools \"Bash(git push:*)\"";
 /// Wait this long after the newest comment before resuming, so a burst becomes one run.
 pub const DEBOUNCE_SECS: i64 = 6;
 
@@ -25,7 +25,7 @@ How to communicate:
 - Needs a real conversation (design decision, unclear scope, more than a couple of sentences): `cr chat-request {id} \"topic\"`, then end your run. The human will open this session interactively.
 - When resumed, the new comments are in the message itself. Don't re-read the ticket unless you need something else from it.
 
-Work rules: commit with \"CR-{id}\" in the message. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished run `cr review {id}` (or `cr done {id}` if trivial).";
+Work rules: commit with \"CR-{id}\" in the message. Never `git push`: the human reviews and pushes in batches. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished run `cr review {id}` (or `cr done {id}` if trivial).";
 
 pub fn agent_name(id: i64) -> String {
     format!("agent-{id}")
