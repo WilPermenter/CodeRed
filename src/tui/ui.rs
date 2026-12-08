@@ -86,7 +86,17 @@ fn wrap(s: &str, w: usize, max_lines: usize) -> Vec<String> {
 fn card<'a>(t: &Task, w: usize, me: &str, show_project: bool) -> ListItem<'a> {
     let mut lines: Vec<Line> = vec![];
     let mut head = vec![Span::styled(format!("CR-{}", t.id), Style::new().bold().fg(Color::White)), Span::raw(" "), prio_span(t.priority)];
-    if let Some(c) = &t.claimed_by {
+    if let Some(st) = &t.agent_state {
+        let (txt, style) = match st.as_str() {
+            "needs_you" => (" ❓ needs you", Style::new().fg(Color::Rgb(229, 192, 123)).bold()),
+            "chat_requested" => (" 💬 wants chat", Style::new().fg(Color::Rgb(199, 146, 234)).bold()),
+            "running" => (" 🤖 working", Style::new().fg(Color::Rgb(86, 182, 194))),
+            "queued" => (" ⏳ starting", Style::new().fg(DIM)),
+            "chatting" => (" 🗨 in chat", Style::new().fg(Color::Rgb(152, 195, 121))),
+            _ => (" 🤖 idle", Style::new().fg(DIM)),
+        };
+        head.push(Span::styled(txt, style));
+    } else if let Some(c) = &t.claimed_by {
         let label = actor_label(c, me);
         let alive = claim_alive(c);
         let (icon, color) = if label == "you" { ("●", Color::Rgb(152, 195, 121)) } else if alive { ("🤖", Color::Rgb(86, 182, 194)) } else { ("💤", DIM) };
@@ -143,10 +153,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .tasks
         .iter()
         .filter_map(|t| t.claimed_by.as_deref())
-        .filter(|c| *c != app.me && claim_alive(c))
+        .filter(|c| *c != app.me && claim_alive(c) && !c.starts_with("agent-"))
         .collect();
     agents.sort();
     agents.dedup();
+    let attention = app.tasks.iter().filter(|t| matches!(t.agent_state.as_deref(), Some("needs_you") | Some("chat_requested"))).count();
     let left = Line::from(vec![
         Span::styled(" ▲ CODE RED ", Style::new().bg(RED).fg(Color::White).bold()),
         Span::raw("  "),
@@ -159,8 +170,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         if app.filter.is_empty() { Span::raw("") } else { Span::styled(format!("   filter “{}”", app.filter), Style::new().fg(Color::Rgb(229, 192, 123))) },
     ]);
     let right = Line::from(vec![
-        Span::styled(format!("{open} open · {doing} doing · "), Style::new().fg(DIM)),
-        Span::styled(format!("🤖 {} active", agents.len()), Style::new().fg(Color::Rgb(86, 182, 194))),
+        if attention > 0 { Span::styled(format!(" ❓ {attention} need you "), Style::new().bg(Color::Rgb(229, 192, 123)).fg(Color::Black).bold()) } else { Span::raw("") },
+        Span::styled(format!(" {open} open · {doing} doing · "), Style::new().fg(DIM)),
+        Span::styled(
+            format!("🤖 {} active", agents.len() + app.tasks.iter().filter(|t| t.agent_state.as_deref() == Some("running")).count()),
+            Style::new().fg(Color::Rgb(86, 182, 194)),
+        ),
         Span::styled(" · ", Style::new().fg(DIM)),
         if app.watcher { Span::styled("⚡ triggers on ", Style::new().fg(Color::Rgb(229, 192, 123))) } else { Span::styled("⚡ triggers off ", Style::new().fg(DIM)) },
     ]);
@@ -237,8 +252,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     let keys: &[(&str, &str)] = match app.mode {
-        Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
-        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
+        Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("o", "chat"), ("A", "agent"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
+        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
     };
     let mut spans = vec![];
     for (k, d) in keys {
@@ -309,7 +324,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(status_color(&t.status)))
         .title(Span::styled(" ticket ", Style::new().bold()))
-        .title_bottom(Line::styled(" c comment · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
+        .title_bottom(Line::styled(" c comment · o chat · A agent · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), r);
 }
@@ -344,6 +359,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("+ / -", "raise / lower priority"),
         ("m", "toggle #manual (agents and triggers leave it alone)"),
         ("u", "release claim"),
+        ("Agents", ""),
+        ("A / W", "hand to a detached agent (W = in its own git worktree)"),
+        ("c", "comment = message the agent (it resumes with only new comments)"),
+        ("o / O", "open the agent's session live, like /resume (O interrupts it)"),
         ("View", ""),
         ("p", "cycle project (all → each)"),
         ("e", "cycle epic"),

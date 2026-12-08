@@ -55,10 +55,29 @@ runs the tests, comments a PASS or CHANGES NEEDED verdict, and moves the ticket 
 Tickets tagged `#manual` (press `m` on the board) are skipped by triggers and by `cr next`.
 Several watchers can run at once without double-firing.
 
+## Detached agents (talk to them through tickets)
+
+```
+cr assign 12 [-w] [-m "use the v2 API"]   # agent-12 gets its own Claude session and starts working
+cr comment 12 "actually, skip gzip"       # it resumes with just that comment
+cr chat 12                                # open its session live, like /resume; exit → detached again
+cr agents                                 # who's working, who needs you
+```
+
+Each agent's final message for a run is posted to the ticket as its reply. Agents can `cr ask` a short question
+(the card shows ❓ needs you) or `cr chat-request` when they need a real conversation (💬 wants chat).
+`-w` puts the agent in its own git worktree on branch `cr-12`, so several agents can work in one repo without
+stepping on each other.
+
+Token use: the watcher (plain Rust) does all the waiting, so an idle agent costs nothing. A resume sends only
+comments the agent hasn't seen: never the whole thread, never its own replies. A burst of comments is batched into
+one run. The watcher starts itself in the background when needed (log: `~/.codered/watch.log`).
+Agent permissions come from `cr agents --flags "..."`. The default is `--permission-mode acceptEdits` with Read/Edit/Write/Grep/Glob/Bash.
+
 ## Board keys
 
 `h j k l` move · `H L` move ticket between columns · `Enter` open · `a` add · `s` start · `d` done · `b` block ·
-`c` comment · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
+`c` comment · `A` assign agent (`W` in a worktree) · `o` open agent chat · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
 
 ## Agents
 

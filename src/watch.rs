@@ -1,6 +1,7 @@
 //! Trigger engine: `cr watch` follows the event log and launches commands (usually a
 //! headless Claude Code agent) when a ticket enters a status.
 
+use crate::agent;
 use crate::db::{Db, Task, Trigger};
 use anyhow::Result;
 use std::io::Write;
@@ -28,6 +29,19 @@ pub fn render_prompt(tpl: &str, t: &Task) -> String {
 
 fn pid_alive(pid: i64) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+enum Handle {
+    Child(Child),
+    Pid(i64),
+}
+
+struct AgentRun {
+    run: i64,
+    task: i64,
+    handle: Handle,
+    out: Option<String>,
+    log: Option<String>,
 }
 
 struct Running {
@@ -82,10 +96,19 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
     };
     let enabled = db.triggers()?.iter().filter(|t| t.enabled).count();
     if !quiet {
-        eprintln!("⚡ Code Red watcher running: {enabled} trigger(s) enabled, max {max_parallel} parallel. Ctrl-C to stop.");
+        eprintln!("⚡ Code Red watcher running: {enabled} trigger(s), detached agents on, max {max_parallel} parallel. Ctrl-C to stop.");
         eprintln!("   logs: {}", Db::home().join("runs").display());
     }
     let mut running: Vec<Running> = vec![];
+    let mut agents: Vec<AgentRun> = vec![];
+    // Agent runs from a previous watcher: adopt live ones, settle finished ones.
+    for (run, task, pid, out, log) in db.open_agent_runs()? {
+        match pid.filter(|p| pid_alive(*p)) {
+            Some(p) => agents.push(AgentRun { run, task, handle: Handle::Pid(p), out, log }),
+            None => agent::finish_run(db, run, task, None, out.as_deref(), log.as_deref())?,
+        }
+    }
+    let human = std::env::var("USER").unwrap_or_default();
     loop {
         db.meta_set("watch_heartbeat", &chrono::Utc::now().timestamp().to_string())?;
 
@@ -105,6 +128,64 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
             }
         }
 
+        // Reap agent runs and post their replies.
+        let mut i = 0;
+        while i < agents.len() {
+            let done: Option<Option<i32>> = match &mut agents[i].handle {
+                Handle::Child(c) => c.try_wait()?.map(|s| s.code()),
+                Handle::Pid(p) => (!pid_alive(*p)).then_some(None),
+            };
+            if let Some(code) = done {
+                let a = agents.remove(i);
+                agent::finish_run(db, a.run, a.task, code, a.out.as_deref(), a.log.as_deref())?;
+                if !quiet {
+                    eprintln!("✓ agent-{} run finished (exit {:?})", a.task, code);
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        // Agents with something new to do. Only unseen comments are sent, batched.
+        for t in db.agent_tasks()? {
+            if running.len() + agents.len() >= max_parallel {
+                break;
+            }
+            let state = t.agent_state.clone().unwrap_or_default();
+            let (prompt, upto, first) = match state.as_str() {
+                "queued" => (agent::first_prompt(&t, &db.agent_extra(t.id)?), 0, true),
+                "idle" | "needs_you" | "chat_requested" => {
+                    let pending = db.unseen_comments(t.id)?;
+                    let Some(newest) = pending.last() else { continue };
+                    let age = chrono::DateTime::parse_from_rfc3339(&newest.created_at)
+                        .map(|d| chrono::Utc::now().timestamp() - d.timestamp())
+                        .unwrap_or(i64::MAX);
+                    if age < agent::DEBOUNCE_SECS {
+                        continue; // more may be coming; send them together
+                    }
+                    let label = |a: &str| if a == human { "human".to_string() } else { a.to_string() };
+                    (agent::resume_prompt(&t, &pending, label), newest.id, false)
+                }
+                _ => continue,
+            };
+            if !db.begin_agent_run(t.id, &state, upto)? {
+                continue; // another watcher took it
+            }
+            match agent::spawn_run(db, &t, &prompt, first) {
+                Ok(sp) => {
+                    if !quiet {
+                        eprintln!("▶ agent-{} {} (pid {})", t.id, if first { "started" } else { "resumed" }, sp.child.id());
+                    }
+                    let (out, log) = db.open_agent_runs()?.into_iter().find(|r| r.0 == sp.run).map(|r| (r.3, r.4)).unwrap_or_default();
+                    agents.push(AgentRun { run: sp.run, task: sp.task, handle: Handle::Child(sp.child), out, log });
+                }
+                Err(e) => {
+                    db.set_agent_state(t.id, Some("needs_you"))?;
+                    db.add_comment(t.id, &t.agent.clone().unwrap_or_else(|| agent::agent_name(t.id)), &format!("⚠ couldn't start: {e:#}"))?;
+                }
+            }
+        }
+
         let triggers: Vec<Trigger> = db.triggers()?.into_iter().filter(|t| t.enabled).collect();
         'events: for ev in db.events(None, None, None, Some(cursor), 200)? {
             let (Some(ns), Some(tid)) = (ev.new_status.clone(), ev.task_id) else {
@@ -115,7 +196,7 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
                 if trg.project.as_deref().map_or(false, |p| ev.project.as_deref() != Some(p)) {
                     continue;
                 }
-                if running.len() >= max_parallel {
+                if running.len() + agents.len() >= max_parallel {
                     break 'events; // retry this event next tick
                 }
                 let Ok(task) = db.get_task(tid) else { continue };

@@ -49,6 +49,7 @@ pub struct App {
     pub detail_scroll: u16,
     pub detail: Option<(i64, Vec<Comment>, Vec<Link>)>,
     pub watcher: bool,
+    pending_chat: Option<(i64, bool)>,
     dv: i64,
     last_slow: Instant,
 }
@@ -98,6 +99,7 @@ impl App {
             detail_scroll: 0,
             detail: None,
             watcher: false,
+            pending_chat: None,
             dv,
             last_slow: Instant::now(),
         };
@@ -118,6 +120,18 @@ impl App {
                 if let TermEvent::Key(k) = event::read()? {
                     if k.kind == KeyEventKind::Press && self.on_key(k)? {
                         return Ok(());
+                    }
+                    if let Some((id, stop)) = self.pending_chat.take() {
+                        // Hand the terminal to `claude --resume`, then come back to the board.
+                        ratatui::restore();
+                        let r = crate::agent::open_chat(&self.db, id, stop);
+                        *terminal = ratatui::init();
+                        terminal.clear()?;
+                        self.reload()?;
+                        match r {
+                            Ok(()) => self.say(format!("back from CR-{id}; its agent is detached again")),
+                            Err(e) => self.err(e),
+                        }
                     }
                 }
             }
@@ -321,6 +335,10 @@ impl App {
             }
             KeyCode::Char('+') | KeyCode::Char('=') => self.bump_priority(-1)?,
             KeyCode::Char('-') | KeyCode::Char('_') => self.bump_priority(1)?,
+            KeyCode::Char('A') => self.assign_selected(false)?,
+            KeyCode::Char('W') => self.assign_selected(true)?,
+            KeyCode::Char('o') => self.chat_selected(false),
+            KeyCode::Char('O') => self.chat_selected(true),
             KeyCode::Char('a') | KeyCode::Char('n') => self.begin_input(InputKind::Add),
             KeyCode::Char('c') if self.selected().is_some() => self.begin_input(InputKind::Comment),
             KeyCode::Char('b') if self.selected().is_some() => self.begin_input(InputKind::Block),
@@ -362,6 +380,9 @@ impl App {
             KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
             KeyCode::Char('c') => self.begin_input(InputKind::Comment),
             KeyCode::Char('b') => self.begin_input(InputKind::Block),
+            KeyCode::Char('o') => self.chat_selected(false),
+            KeyCode::Char('O') => self.chat_selected(true),
+            KeyCode::Char('A') => self.assign_selected(false)?,
             KeyCode::Char('s') => self.start_selected()?,
             KeyCode::Char('d') => self.set_selected_status("done")?,
             KeyCode::Char('H') | KeyCode::Char('<') => self.move_selected(-1)?,
@@ -449,6 +470,10 @@ impl App {
                     let body = text.to_string();
                     self.act(t.id, |db, me| {
                         db.add_comment(t.id, me, &body)?;
+                        if t.agent_state.is_some() && t.agent_state.as_deref() != Some("chatting") {
+                            crate::agent::ensure_watcher(db)?;
+                            return Ok(format!("sent to {} (it resumes in a few seconds)", t.agent.clone().unwrap_or_default()));
+                        }
                         Ok(format!("commented on CR-{}", t.id))
                     })?;
                 }
@@ -467,6 +492,25 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn assign_selected(&mut self, worktree: bool) -> Result<()> {
+        let Some(t) = self.selected().cloned() else { return Ok(()) };
+        self.act(t.id, |db, me| {
+            let a = crate::agent::assign(db, t.id, worktree, "", false, me)?;
+            Ok(format!("🤖 {} is on CR-{}{}. Comment (c) to steer it, o to chat", a.agent, t.id, if worktree { " in its own worktree" } else { "" }))
+        })
+    }
+
+    fn chat_selected(&mut self, stop: bool) {
+        let Some(t) = self.selected().cloned() else { return };
+        if t.session_id.is_none() {
+            self.err(anyhow::anyhow!("CR-{} has no agent session. Press A to assign one", t.id));
+        } else if t.agent_state.as_deref() == Some("running") && !stop {
+            self.err(anyhow::anyhow!("agent-{} is mid-run. Wait, or press O to interrupt and chat", t.id));
+        } else {
+            self.pending_chat = Some((t.id, stop));
+        }
     }
 
     fn start_selected(&mut self) -> Result<()> {

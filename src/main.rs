@@ -1,3 +1,4 @@
+mod agent;
 mod bulk;
 mod db;
 mod fmt;
@@ -209,10 +210,45 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: i64,
     },
-    /// Run the trigger engine (leave it going in a terminal tab)
+    /// Run the engine for triggers and detached agents (started automatically when needed)
     Watch {
-        #[arg(long, default_value_t = 3)]
+        /// Max agents/trigger commands running at once
+        #[arg(long, default_value_t = 4)]
         max: usize,
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Hand a ticket to a detached Claude agent with its own session. Steer it with comments.
+    Assign {
+        id: String,
+        /// Work in a separate git worktree on branch cr-<id> (safe for many agents in one repo)
+        #[arg(short, long)]
+        worktree: bool,
+        /// Extra instructions for the agent
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Take the ticket even if someone else holds it
+        #[arg(long)]
+        force: bool,
+    },
+    /// Take the ticket back from its detached agent
+    Unassign { id: String },
+    /// Open a ticket's agent session interactively (like /resume). It goes back to detached when you exit.
+    Chat {
+        id: String,
+        /// Interrupt the agent if it's mid-run
+        #[arg(long)]
+        stop: bool,
+    },
+    /// (agents) Ask the human a short question on the ticket, then end your run
+    Ask { id: String, text: Vec<String> },
+    /// (agents) Ask the human to open an interactive chat, then end your run
+    ChatRequest { id: String, text: Vec<String> },
+    /// Detached agents and what they're doing
+    Agents {
+        /// Set the flags passed to every agent's `claude` command
+        #[arg(long)]
+        flags: Option<String>,
     },
     /// Write every ticket out as markdown (for a git-tracked snapshot)
     Export { dir: PathBuf },
@@ -534,7 +570,14 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             }
             let id = parse_id(&id)?;
             let cid = db.add_comment(id, me, body.trim())?;
-            ctx.print(&serde_json::json!({"comment_id": cid, "task_id": id}), || format!("commented on CR-{id}"));
+            let t = db.get_task(id)?;
+            let to_agent = t.agent_state.is_some() && t.agent.as_deref() != Some(me) && t.agent_state.as_deref() != Some("chatting");
+            if to_agent {
+                agent::ensure_watcher(db)?;
+            }
+            ctx.print(&serde_json::json!({"comment_id": cid, "task_id": id}), || {
+                if to_agent { format!("commented on CR-{id}; {} will pick it up in a few seconds", t.agent.clone().unwrap_or_default()) } else { format!("commented on CR-{id}") }
+            });
         }
         Cmd::Claim { id, force } => {
             let t = db.claim(parse_id(&id)?, me, force)?;
@@ -630,7 +673,82 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                     .collect()
             });
         }
-        Cmd::Watch { max } => watch::run(db, max.max(1), false)?,
+        Cmd::Watch { max, quiet } => watch::run(db, max.max(1), quiet)?,
+        Cmd::Assign { id, worktree, message, force } => {
+            let a = agent::assign(db, parse_id(&id)?, worktree, message.as_deref().unwrap_or(""), force, me)?;
+            ctx.print(&a, || {
+                format!(
+                    "🤖 {} is on CR-{} (session {}…, in {}){}\n   steer it: cr comment {} \"...\"    talk live: cr chat {}",
+                    a.agent, a.task, &a.session[..8], a.cwd,
+                    if a.started_watcher { "\n   started the watcher in the background" } else { "" },
+                    a.task, a.task
+                )
+            });
+        }
+        Cmd::Unassign { id } => {
+            let id = parse_id(&id)?;
+            let t = db.get_task(id)?;
+            if t.agent_state.as_deref() == Some("running") {
+                if let Some(pid) = db.running_agent_pid(id)? {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGTERM);
+                    }
+                }
+            }
+            db.unassign_agent(id, me)?;
+            println!("CR-{id} is yours again (the session is kept: `cr chat {id}` still opens it)");
+        }
+        Cmd::Chat { id, stop } => agent::open_chat(db, parse_id(&id)?, stop)?,
+        Cmd::Ask { id, text } => {
+            let id = parse_id(&id)?;
+            let body = if text.is_empty() { read_stdin()? } else { text.join(" ") };
+            db.add_comment(id, me, &format!("❓ {}", body.trim()))?;
+            if db.get_task(id)?.agent_state.is_some() {
+                db.set_agent_state(id, Some("needs_you"))?;
+            }
+            println!("asked on CR-{id}. End your run now; the answer arrives as your next message.");
+        }
+        Cmd::ChatRequest { id, text } => {
+            let id = parse_id(&id)?;
+            let body = if text.is_empty() { read_stdin()? } else { text.join(" ") };
+            db.add_comment(id, me, &format!("💬 Chat requested: {}", body.trim()))?;
+            if db.get_task(id)?.agent_state.is_some() {
+                db.set_agent_state(id, Some("chat_requested"))?;
+            }
+            println!("chat requested on CR-{id}. End your run now; the human will open this session.");
+        }
+        Cmd::Agents { flags } => {
+            if let Some(f) = flags {
+                db.meta_set("agent_flags", &f)?;
+                println!("agent flags: {f}");
+                return Ok(());
+            }
+            let ts = db.agent_tasks()?;
+            ctx.print(&ts, || {
+                let mut s = format!(
+                    "watcher: {}   flags: {}\n",
+                    if watch::watcher_alive(db) { ctx.st.paint("32", "running") } else { ctx.st.paint("2", "idle (starts automatically)") },
+                    ctx.st.paint("2", &agent::flags(db))
+                );
+                if ts.is_empty() {
+                    s += "no detached agents. Hand one a ticket with: cr assign <id>\n";
+                }
+                for t in &ts {
+                    let st = t.agent_state.as_deref().unwrap_or("");
+                    let painted = match st {
+                        "needs_you" => ctx.st.paint("33;1", "❓ needs you"),
+                        "chat_requested" => ctx.st.paint("35;1", "💬 wants chat"),
+                        "running" => ctx.st.paint("36", "working"),
+                        "queued" => ctx.st.paint("2", "queued"),
+                        "chatting" => ctx.st.paint("32", "in chat"),
+                        _ => ctx.st.paint("2", "idle"),
+                    };
+                    s += &format!("{:<8} {:<14} {}  {}\n", ctx.st.paint("1", &format!("CR-{}", t.id)), painted, t.title, ctx.st.paint("2", &format!("({})", t.project)));
+                }
+                s
+            });
+        }
         Cmd::Export { dir } => export(ctx, &dir)?,
         Cmd::Hook => {
             let p = git::install_hook()?;
@@ -880,6 +998,7 @@ All my work is tracked in **Code Red**, a local ticket system driven by the `cr`
 - Working on a ticket: `cr start <id>` first. When the code is ready for review, `cr review <id> -m "what changed"`. When it's done, `cr done <id> -m "summary"`. Put `CR-<id>` in commit messages.
 - Leave decisions, findings and dead ends as `cr comment <id> "..."`. Future agents read those.
 - Before fixing a bug, `cr search "<words>"` to find related past tickets, then comment on the old ticket.
+- "Hand CR-12 to an agent" → `cr assign 12` (add `-w` for its own git worktree, `-m "..."` for instructions). It runs detached; comments steer it, `cr chat 12` opens its session live.
 - Never work a ticket someone else has claimed. Don't mark tickets done unless the work is actually finished.
 "#;
 

@@ -117,6 +117,30 @@ CREATE TRIGGER comments_ad AFTER DELETE ON comments BEGIN
 END;
 "#;
 
+const SCHEMA_VERSION: i64 = 2;
+
+const SCHEMA_V2: &str = r#"
+ALTER TABLE tasks ADD COLUMN session_id TEXT;
+ALTER TABLE tasks ADD COLUMN agent TEXT;
+ALTER TABLE tasks ADD COLUMN agent_state TEXT;
+ALTER TABLE tasks ADD COLUMN agent_cwd TEXT;
+ALTER TABLE tasks ADD COLUMN agent_seen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN agent_extra TEXT NOT NULL DEFAULT '';
+CREATE INDEX tasks_agent_state ON tasks(agent_state);
+CREATE TABLE agent_runs(
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  pid INTEGER,
+  out_path TEXT,
+  log_path TEXT,
+  started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+  finished_at TEXT,
+  exit_code INTEGER
+);
+"#;
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Task {
     pub id: i64,
@@ -133,6 +157,11 @@ pub struct Task {
     pub created_at: String,
     pub updated_at: String,
     pub closed_at: Option<String>,
+    /// Detached agent: its Claude session, identity, state and working dir.
+    pub session_id: Option<String>,
+    pub agent: Option<String>,
+    pub agent_state: Option<String>,
+    pub agent_cwd: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -353,11 +382,16 @@ fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
         closed_at: r.get(13)?,
+        session_id: r.get(14)?,
+        agent: r.get(15)?,
+        agent_state: r.get(16)?,
+        agent_cwd: r.get(17)?,
     })
 }
 
 const TASK_SELECT: &str = "SELECT t.id, p.name, e.key, t.title, t.body, t.status, t.priority, t.tags, \
-  t.claimed_by, t.claimed_at, t.created_by, t.created_at, t.updated_at, t.closed_at \
+  t.claimed_by, t.claimed_at, t.created_by, t.created_at, t.updated_at, t.closed_at, \
+  t.session_id, t.agent, t.agent_state, t.agent_cwd \
   FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN epics e ON e.id = t.epic_id";
 
 const STATUS_RANK: &str = "CASE t.status WHEN 'doing' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
@@ -396,15 +430,22 @@ impl Db {
     }
 
     fn migrate(&self) -> Result<()> {
-        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v < 1 {
-            self.tx(|| {
-                self.conn.execute_batch(SCHEMA_V1)?;
-                self.conn.execute_batch("PRAGMA user_version = 1")?;
-                Ok(())
-            })?;
+        let version = || -> Result<i64> { Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?) };
+        if version()? >= SCHEMA_VERSION {
+            return Ok(());
         }
-        Ok(())
+        // Re-check inside the write lock: another process may have just migrated.
+        self.tx(|| {
+            let v = version()?;
+            if v < 1 {
+                self.conn.execute_batch(SCHEMA_V1)?;
+            }
+            if v < 2 {
+                self.conn.execute_batch(SCHEMA_V2)?;
+            }
+            self.conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            Ok(())
+        })
     }
 
     /// Run `f` inside BEGIN IMMEDIATE so concurrent agents serialize on writes.
@@ -1016,5 +1057,113 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ----- detached agents -----
+
+    pub fn assign_agent(&self, id: i64, session: &str, agent: &str, cwd: &str, extra: &str, actor: &str) -> Result<()> {
+        // Everything before now counts as seen: the first prompt tells it to read the ticket.
+        let upto = self.max_comment_id(id)?;
+        self.conn.execute(
+            &format!(
+                "UPDATE tasks SET session_id=?2, agent=?3, agent_cwd=?4, agent_extra=?5, agent_state='queued', \
+                 agent_seen=?6, updated_at={NOW} WHERE id=?1"
+            ),
+            params![id, session, agent, cwd, extra, upto],
+        )?;
+        self.log(Some(id), actor, "agent", &format!("assigned to {agent}"), None)?;
+        Ok(())
+    }
+
+    pub fn agent_extra(&self, id: i64) -> Result<String> {
+        Ok(self.conn.query_row("SELECT agent_extra FROM tasks WHERE id=?1", [id], |r| r.get(0))?)
+    }
+
+    pub fn set_agent_state(&self, id: i64, state: Option<&str>) -> Result<()> {
+        self.conn.execute(&format!("UPDATE tasks SET agent_state=?2, updated_at={NOW} WHERE id=?1"), params![id, state])?;
+        Ok(())
+    }
+
+    pub fn set_session(&self, id: i64, session: &str) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET session_id=?2 WHERE id=?1", params![id, session])?;
+        Ok(())
+    }
+
+    /// Atomically move an agent from `from` state to running, advancing its seen-cursor.
+    /// Only one watcher wins; the rest get false.
+    pub fn begin_agent_run(&self, id: i64, from: &str, seen_upto: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET agent_state='running', agent_seen=MAX(agent_seen, ?3) WHERE id=?1 AND agent_state=?2",
+            params![id, from, seen_upto],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn mark_seen(&self, id: i64, upto: i64) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET agent_seen=MAX(agent_seen, ?2) WHERE id=?1", params![id, upto])?;
+        Ok(())
+    }
+
+    pub fn max_comment_id(&self, id: i64) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id),0) FROM comments WHERE task_id=?1", [id], |r| r.get(0))?)
+    }
+
+    /// Comments the agent hasn't been sent yet (never its own).
+    pub fn unseen_comments(&self, id: i64) -> Result<Vec<Comment>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.author, c.body, c.created_at FROM comments c JOIN tasks t ON t.id = c.task_id \
+             WHERE c.task_id=?1 AND c.id > t.agent_seen AND c.author != COALESCE(t.agent,'') ORDER BY c.id",
+        )?;
+        let rows = st.query_map([id], |r| Ok(Comment { id: r.get(0)?, author: r.get(1)?, body: r.get(2)?, created_at: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn agent_tasks(&self) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!("{TASK_SELECT} WHERE t.agent_state IS NOT NULL ORDER BY t.id"))?;
+        let rows = st.query_map([], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn unassign_agent(&self, id: i64, actor: &str) -> Result<()> {
+        self.conn.execute(
+            &format!("UPDATE tasks SET agent_state=NULL, claimed_by=CASE WHEN claimed_by=agent THEN NULL ELSE claimed_by END, updated_at={NOW} WHERE id=?1"),
+            [id],
+        )?;
+        self.log(Some(id), actor, "agent", "unassigned", None)?;
+        Ok(())
+    }
+
+    pub fn add_agent_run(&self, task: i64, session: &str, kind: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "INSERT INTO agent_runs(task_id, session_id, kind) VALUES (?1,?2,?3) RETURNING id",
+            params![task, session, kind],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn update_agent_run(&self, run: i64, pid: Option<u32>, out: Option<&str>, log: Option<&str>, exit: Option<i32>, finished: bool) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "UPDATE agent_runs SET pid=COALESCE(?2,pid), out_path=COALESCE(?3,out_path), log_path=COALESCE(?4,log_path), \
+                 exit_code=COALESCE(?5,exit_code), finished_at=CASE WHEN ?6 THEN {NOW} ELSE finished_at END WHERE id=?1"
+            ),
+            params![run, pid, out, log, exit, finished],
+        )?;
+        Ok(())
+    }
+
+    /// Unfinished runs: (run id, task id, pid, out path, log path)
+    pub fn open_agent_runs(&self) -> Result<Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)>> {
+        let mut st = self.conn.prepare("SELECT id, task_id, pid, out_path, log_path FROM agent_runs WHERE finished_at IS NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn running_agent_pid(&self, task: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT pid FROM agent_runs WHERE task_id=?1 AND finished_at IS NULL ORDER BY id DESC LIMIT 1", [task], |r| r.get(0))
+            .optional()?
+            .flatten())
     }
 }
