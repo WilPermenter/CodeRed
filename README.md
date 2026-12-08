@@ -1,4 +1,6 @@
 # ▲ Code Red
+[![No network](https://github.com/WilPermenter/CodeRed/actions/workflows/no-network.yml/badge.svg)](https://github.com/WilPermenter/CodeRed/actions/workflows/no-network.yml)
+
 <img width="1080" height="786" alt="image" src="https://github.com/user-attachments/assets/5d61043e-38a4-4bfa-a520-3f03124e40be" />
 
 A local ticket system for one human and many AI agents. A single `cr` binary does everything:
@@ -74,6 +76,28 @@ rm -rf ~/.codered                                                    # remove ev
 | `CR_EDITOR`, then `EDITOR` | Editor for opening files and long text (falls back to `hx`) |
 | `cr agents --flags "..."` | Permissions for detached agents (default `--permission-mode acceptEdits` with Read/Edit/Write/Grep/Glob/Bash) |
 | `cr push --policy on-approve` | Push after every approval in this repo instead of batching |
+
+## Privacy
+
+Code Red collects nothing. It has no networking code at all: no telemetry, no analytics, no update checks, no
+server of its own. Your tickets live in `~/.codered/` and never leave your machine through `cr`.
+
+The only network traffic comes from the programs it starts for you:
+- **`claude`**, for agents, talks to Anthropic exactly as it does when you run it yourself.
+- **`git push`** goes to your own remote, and only when you press `P` or run `cr push`.
+- **Triggers** run shell commands that you write.
+
+Don't take our word for it:
+
+```sh
+unshare -rn cr ls        # run cr with the network switched off: everything works
+grep -rnE 'std::net|TcpStream|UdpSocket' src                       # no socket code
+grep -E '^name = "(reqwest|hyper|ureq|curl|tokio|rustls)"' Cargo.lock  # no network crates
+```
+
+The [No network](.github/workflows/no-network.yml) check runs on every push. It fails the build if a
+networking, TLS or telemetry crate enters the dependency tree ([`deny.toml`](deny.toml)) or socket code appears in
+`src/`, and it runs `cr` with the network switched off.
 
 ---
 

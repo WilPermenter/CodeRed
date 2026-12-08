@@ -1,0 +1,37 @@
+name: No network
+
+# Proves Code Red has no networking of its own: no network crates, no socket code,
+# and it works with the network switched off.
+on:
+  push:
+  pull_request:
+
+jobs:
+  no-network:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No network or telemetry crates (deny.toml)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans
+
+      - name: No socket code in src/
+        run: |
+          if grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket' src; then
+            echo "::error::src/ uses networking"; exit 1
+          fi
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Works with the network switched off
+        run: |
+          export CODERED_HOME="$RUNNER_TEMP/codered"
+          sudo --preserve-env=CODERED_HOME unshare -n sh -c '
+            set -e
+            ./target/release/cr add "offline test" -p demo
+            ./target/release/cr ls -p demo | grep -q "offline test"
+            ./target/release/cr search offline | grep -q "offline"
+          '

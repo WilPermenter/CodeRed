@@ -1,0 +1,32 @@
+# Code Red never talks to the network on its own. This list keeps it that way:
+# CI (`cargo deny check bans`) fails if any of these crates enters the dependency tree,
+# directly or through another dependency.
+[bans]
+deny = [
+    # HTTP clients and servers
+    { crate = "reqwest", reason = "no network access" },
+    { crate = "hyper", reason = "no network access" },
+    { crate = "h2", reason = "no network access" },
+    { crate = "ureq", reason = "no network access" },
+    { crate = "minreq", reason = "no network access" },
+    { crate = "attohttpc", reason = "no network access" },
+    { crate = "isahc", reason = "no network access" },
+    { crate = "surf", reason = "no network access" },
+    { crate = "curl", reason = "no network access" },
+    { crate = "curl-sys", reason = "no network access" },
+    { crate = "awc", reason = "no network access" },
+    { crate = "tungstenite", reason = "no network access" },
+    # Async network runtimes and sockets
+    { crate = "tokio", reason = "no network access" },
+    { crate = "async-std", reason = "no network access" },
+    { crate = "smol", reason = "no network access" },
+    { crate = "socket2", reason = "no network access" },
+    # TLS
+    { crate = "rustls", reason = "no network access" },
+    { crate = "native-tls", reason = "no network access" },
+    { crate = "openssl", reason = "no network access" },
+    { crate = "openssl-sys", reason = "no network access" },
+    # Telemetry and crash reporting
+    { crate = "sentry", reason = "no telemetry" },
+    { crate = "opentelemetry", reason = "no telemetry" },
+]
