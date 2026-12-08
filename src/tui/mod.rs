@@ -27,6 +27,7 @@ pub enum InputKind {
     Block,
     Filter,
     TestPlan,
+    DeployNotes,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,6 +38,7 @@ pub enum Mode {
     Help,
     Files,
     ConfirmTest,
+    Release,
 }
 
 /// Things that need the real terminal: the board steps aside while they run.
@@ -78,6 +80,8 @@ pub struct App {
     pub paused: bool,
     kill_armed: Option<Instant>,
     push_armed: Option<Instant>,
+    pub release_plan: Option<crate::release::Plan>,
+    ship_armed: Option<Instant>,
     /// Unpushed commits for the project in focus: (project, count, branch, policy)
     pub unpushed: Option<(String, usize, String, String)>,
     dv: i64,
@@ -150,6 +154,8 @@ impl App {
             paused: false,
             kill_armed: None,
             push_armed: None,
+            release_plan: None,
+            ship_armed: None,
             unpushed: None,
             dv,
             last_slow: Instant::now(),
@@ -401,6 +407,7 @@ impl App {
             Mode::Help => self.mode = Mode::Board,
             Mode::Files => self.on_files(k),
             Mode::ConfirmTest => self.on_confirm_test(k)?,
+            Mode::Release => self.on_release(k)?,
             Mode::Detail => self.on_detail(k)?,
             Mode::Board => return self.on_board(k),
         }
@@ -465,6 +472,8 @@ impl App {
             KeyCode::Char('y') => self.approve_selected()?,
             KeyCode::Char('P') => self.push_focus(),
             KeyCode::Char('T') if self.selected().is_some() => self.begin_input(InputKind::TestPlan),
+            KeyCode::Char('N') if self.selected().is_some() => self.begin_input(InputKind::DeployNotes),
+            KeyCode::Char('R') => self.open_release()?,
             KeyCode::Char('t') => self.confirm_test(),
             KeyCode::Char('a') | KeyCode::Char('n') => self.begin_input(InputKind::Add),
             KeyCode::Char('c') if self.selected().is_some() => self.begin_input(InputKind::Comment),
@@ -516,6 +525,7 @@ impl App {
             KeyCode::Char('D') => self.diff_selected(),
             KeyCode::Char('y') => self.approve_selected()?,
             KeyCode::Char('T') => self.begin_input(InputKind::TestPlan),
+            KeyCode::Char('N') => self.begin_input(InputKind::DeployNotes),
             KeyCode::Char('t') => self.confirm_test(),
             KeyCode::Char(c @ '1'..='9') => self.open_file(c as usize - '1' as usize),
             KeyCode::Char('s') => self.start_selected()?,
@@ -533,6 +543,7 @@ impl App {
         let draft = match kind {
             InputKind::Comment | InputKind::Block => self.selected().and_then(|t| self.drafts.get(&(t.id, kind as u8)).cloned()),
             InputKind::TestPlan => self.selected().map(|t| self.drafts.get(&(t.id, kind as u8)).cloned().unwrap_or_else(|| t.test_plan.clone())),
+            InputKind::DeployNotes => self.selected().map(|t| self.drafts.get(&(t.id, kind as u8)).cloned().unwrap_or_else(|| t.deploy_notes.clone())),
             _ => None,
         };
         self.tb = TextBox::default();
@@ -541,7 +552,7 @@ impl App {
     }
 
     pub fn multiline(kind: InputKind) -> bool {
-        matches!(kind, InputKind::Comment | InputKind::Block | InputKind::TestPlan)
+        matches!(kind, InputKind::Comment | InputKind::Block | InputKind::TestPlan | InputKind::DeployNotes)
     }
 
     fn draft_key(&self, kind: InputKind) -> Option<(i64, u8)> {
@@ -569,7 +580,7 @@ impl App {
                         self.filter.clear();
                         self.rebuild();
                     }
-                    InputKind::Comment | InputKind::Block | InputKind::TestPlan => {
+                    InputKind::Comment | InputKind::Block | InputKind::TestPlan | InputKind::DeployNotes => {
                         if let Some(key) = self.draft_key(kind) {
                             if self.tb.is_empty() {
                                 self.drafts.remove(&key);
@@ -671,6 +682,77 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    // ----- release -----
+
+    fn open_release(&mut self) -> Result<()> {
+        let r = self.db.open_release()?;
+        match crate::release::plan(&self.db, r) {
+            Ok(p) => {
+                self.release_plan = Some(p);
+                self.files_return = self.mode;
+                self.mode = Mode::Release;
+            }
+            Err(e) => self.err(e),
+        }
+        Ok(())
+    }
+
+    fn build_release(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let p = self.release_plan.as_ref()?;
+        let dir = crate::release::out_dir(&p.release);
+        match crate::release::build(&self.db, p, &dir, true) {
+            Ok(paths) => Some(paths),
+            Err(e) => {
+                self.err(e);
+                None
+            }
+        }
+    }
+
+    fn on_release(&mut self, k: KeyEvent) -> Result<()> {
+        let open = |path: PathBuf| External::Open(FileRef { path: path.to_string_lossy().into(), abs: path, line: None, col: None, source: String::new() }, None);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('R') => {
+                self.mode = self.files_return;
+                self.release_plan = None;
+            }
+            KeyCode::Char('b') => {
+                if let Some((sql, notes)) = self.build_release() {
+                    self.say(format!("built {} and {}", sql.display(), notes.file_name().unwrap_or_default().to_string_lossy()));
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some((sql, _)) = self.build_release() {
+                    self.pending = Some(open(sql));
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some((_, notes)) = self.build_release() {
+                    self.pending = Some(open(notes));
+                }
+            }
+            KeyCode::Char('S') => {
+                let armed = self.ship_armed.map_or(false, |at| at.elapsed() < Duration::from_secs(3));
+                if !armed {
+                    self.ship_armed = Some(Instant::now());
+                    self.flash = Some(("press S again to mark this release shipped".into(), Instant::now(), true));
+                    return Ok(());
+                }
+                self.ship_armed = None;
+                if let Some(p) = self.release_plan.take() {
+                    match crate::release::ship(&self.db, &p, &self.me, "") {
+                        Ok(()) => self.say(format!("🚢 release {} shipped", p.release.name)),
+                        Err(e) => self.err(e),
+                    }
+                    self.mode = self.files_return;
+                    self.reload()?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     // ----- testing -----
@@ -838,6 +920,15 @@ impl App {
                             return Ok(format!("sent to {} (it resumes in a few seconds)", t.agent.clone().unwrap_or_default()));
                         }
                         Ok(format!("commented on CR-{}", t.id))
+                    })?;
+                }
+            }
+            InputKind::DeployNotes => {
+                if let Some(t) = self.selected().cloned() {
+                    let notes = text.to_string();
+                    self.act(t.id, |db, me| {
+                        db.set_deploy_notes(t.id, &notes, me)?;
+                        Ok(format!("deploy notes saved on CR-{}", t.id))
                     })?;
                 }
             }

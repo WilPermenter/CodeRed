@@ -117,7 +117,29 @@ CREATE TRIGGER comments_ad AFTER DELETE ON comments BEGIN
 END;
 "#;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+
+const SCHEMA_V4: &str = r#"
+CREATE TABLE releases(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'open',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+  shipped_at TEXT
+);
+ALTER TABLE tasks ADD COLUMN release_id INTEGER;
+ALTER TABLE tasks ADD COLUMN release_pos INTEGER;
+ALTER TABLE tasks ADD COLUMN deploy_notes TEXT NOT NULL DEFAULT '';
+CREATE TABLE sql_scripts(
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  excluded INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+  UNIQUE(task_id, path)
+);
+"#;
 
 const SCHEMA_V3: &str = r#"
 ALTER TABLE tasks ADD COLUMN test_plan TEXT NOT NULL DEFAULT '';
@@ -171,6 +193,9 @@ pub struct Task {
     pub test_plan: String,
     /// queued | running | pass | fail | blocked | stopped
     pub test_state: Option<String>,
+    /// Release this ticket ships in, and what prod needs for it.
+    pub release: Option<String>,
+    pub deploy_notes: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -246,6 +271,17 @@ pub struct TriggerRun {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub exit_code: Option<i64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Release {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub notes: String,
+    pub created_at: String,
+    pub shipped_at: Option<String>,
+    pub tickets: i64,
 }
 
 pub struct OpenRun {
@@ -407,13 +443,17 @@ fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
         agent_cwd: r.get(17)?,
         test_plan: r.get(18)?,
         test_state: r.get(19)?,
+        release: r.get(20)?,
+        deploy_notes: r.get(21)?,
     })
 }
 
 const TASK_SELECT: &str = "SELECT t.id, p.name, e.key, t.title, t.body, t.status, t.priority, t.tags, \
   t.claimed_by, t.claimed_at, t.created_by, t.created_at, t.updated_at, t.closed_at, \
-  t.session_id, t.agent, t.agent_state, t.agent_cwd, t.test_plan, t.test_state \
-  FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN epics e ON e.id = t.epic_id";
+  t.session_id, t.agent, t.agent_state, t.agent_cwd, t.test_plan, t.test_state, \
+  rl.name, t.deploy_notes \
+  FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN epics e ON e.id = t.epic_id \
+  LEFT JOIN releases rl ON rl.id = t.release_id";
 
 const STATUS_RANK: &str = "CASE t.status WHEN 'doing' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
   WHEN 'todo' THEN 3 WHEN 'inbox' THEN 4 WHEN 'done' THEN 5 ELSE 6 END";
@@ -466,6 +506,9 @@ impl Db {
             }
             if v < 3 {
                 self.conn.execute_batch(SCHEMA_V3)?;
+            }
+            if v < 4 {
+                self.conn.execute_batch(SCHEMA_V4)?;
             }
             self.conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
@@ -1189,6 +1232,98 @@ impl Db {
         self.get_task(id)?;
         self.conn.execute(&format!("UPDATE tasks SET test_plan=?2, updated_at={NOW} WHERE id=?1"), params![id, plan])?;
         self.log(Some(id), actor, "testplan", if plan.trim().is_empty() { "cleared" } else { "updated" }, None)?;
+        Ok(())
+    }
+
+    pub fn set_deploy_notes(&self, id: i64, notes: &str, actor: &str) -> Result<()> {
+        self.get_task(id)?;
+        self.conn.execute(&format!("UPDATE tasks SET deploy_notes=?2, updated_at={NOW} WHERE id=?1"), params![id, notes])?;
+        self.log(Some(id), actor, "deploy", if notes.trim().is_empty() { "notes cleared" } else { "notes updated" }, None)?;
+        Ok(())
+    }
+
+    // ----- releases -----
+
+    /// The open release, created on first use (named by date).
+    pub fn open_release(&self) -> Result<Release> {
+        if let Some(r) = self.releases(Some("open"))?.into_iter().next() {
+            return Ok(r);
+        }
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut name = today.clone();
+        let mut n = 2;
+        while self.conn.query_row("SELECT 1 FROM releases WHERE name=?1", [&name], |_| Ok(())).optional()?.is_some() {
+            name = format!("{today}-{n}");
+            n += 1;
+        }
+        self.conn.execute("INSERT INTO releases(name) VALUES (?1)", [&name])?;
+        Ok(self.releases(Some("open"))?.into_iter().next().unwrap())
+    }
+
+    pub fn releases(&self, status: Option<&str>) -> Result<Vec<Release>> {
+        let mut st = self.conn.prepare(
+            "SELECT r.id, r.name, r.status, r.notes, r.created_at, r.shipped_at, (SELECT COUNT(*) FROM tasks t WHERE t.release_id = r.id) \
+             FROM releases r WHERE (?1 IS NULL OR r.status = ?1) ORDER BY r.id DESC",
+        )?;
+        let rows = st.query_map([status], |r| {
+            Ok(Release { id: r.get(0)?, name: r.get(1)?, status: r.get(2)?, notes: r.get(3)?, created_at: r.get(4)?, shipped_at: r.get(5)?, tickets: r.get(6)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn release_by_name(&self, name: &str) -> Result<Release> {
+        self.releases(None)?.into_iter().find(|r| r.name == name).ok_or_else(|| anyhow!("no release named '{name}' (see `cr release ls`)"))
+    }
+
+    pub fn release_add(&self, task: i64, release: i64, actor: &str) -> Result<bool> {
+        let t = self.get_task(task)?;
+        let pos: i64 = self.conn.query_row("SELECT COALESCE(MAX(release_pos),0)+1 FROM tasks WHERE release_id=?1", [release], |r| r.get(0))?;
+        let n = self.conn.execute(
+            "UPDATE tasks SET release_id=?2, release_pos=?3 WHERE id=?1 AND (release_id IS NULL OR release_id != ?2)",
+            params![task, release, pos],
+        )?;
+        if n > 0 {
+            let name: String = self.conn.query_row("SELECT name FROM releases WHERE id=?1", [release], |r| r.get(0))?;
+            self.log(Some(task), actor, "release", &format!("added to {name}{}", t.release.map(|o| format!(" (was {o})")).unwrap_or_default()), None)?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn release_remove(&self, task: i64, actor: &str) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET release_id=NULL, release_pos=NULL WHERE id=?1", [task])?;
+        self.log(Some(task), actor, "release", "removed from release", None)?;
+        Ok(())
+    }
+
+    pub fn release_tasks(&self, release: i64) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!("{TASK_SELECT} WHERE t.release_id = ?1 ORDER BY t.release_pos, t.id"))?;
+        let rows = st.query_map([release], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn rename_release(&self, id: i64, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE releases SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn ship_release(&self, id: i64, notes: &str) -> Result<()> {
+        self.conn.execute(&format!("UPDATE releases SET status='shipped', shipped_at={NOW}, notes=?2 WHERE id=?1"), params![id, notes])?;
+        Ok(())
+    }
+
+    /// Explicit SQL entries for a ticket: (path, excluded)
+    pub fn sql_entries(&self, task: i64) -> Result<Vec<(String, bool)>> {
+        let mut st = self.conn.prepare("SELECT path, excluded FROM sql_scripts WHERE task_id=?1 ORDER BY id")?;
+        let rows = st.query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Include (excluded=false) or exclude a script for a ticket.
+    pub fn set_sql(&self, task: i64, path: &str, excluded: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sql_scripts(task_id, path, excluded) VALUES (?1,?2,?3) ON CONFLICT(task_id, path) DO UPDATE SET excluded=excluded.excluded",
+            params![task, path, excluded],
+        )?;
         Ok(())
     }
 

@@ -4,6 +4,7 @@ mod db;
 mod fmt;
 mod git;
 mod refs;
+mod release;
 mod ship;
 mod usage;
 mod tester;
@@ -155,8 +156,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Release your claim
-    Release {
+    /// Give up your claim on a ticket
+    Unclaim {
         id: String,
         #[arg(long)]
         force: bool,
@@ -281,6 +282,23 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
+    /// Show or set a ticket's deploy notes for prod (text, or "-" for stdin)
+    Deploynotes {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// SQL scripts a ticket ships: list, or `add <path>` / `rm <path>`
+    Sql {
+        id: String,
+        action: Option<String>,
+        path: Option<String>,
+    },
+    /// Releases: what ships next, master SQL script + deploy runbook
+    Release {
+        #[command(subcommand)]
+        cmd: Option<ReleaseCmd>,
+    },
     /// Start a testing agent on a ticket's test plan (after you've reviewed it)
     Test {
         id: String,
@@ -356,6 +374,40 @@ enum EpicCmd {
     },
     Close { key: String },
     Reopen { key: String },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// What's in the open release (or a named one)
+    Show { name: Option<String> },
+    /// All releases
+    Ls,
+    /// Put tickets in the open release
+    Add {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Take tickets out of their release
+    Rm {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Write the master SQL script and RELEASE.md runbook
+    Build {
+        name: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Plain SQL (no psql \set ON_ERROR_STOP)
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Mark the open release as deployed
+    Ship {
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Rename the open release (e.g. to a version)
+    Rename { name: String },
 }
 
 #[derive(Subcommand)]
@@ -628,6 +680,45 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                 println!("test plan saved on CR-{id}");
             }
         }
+        Cmd::Deploynotes { id, text } => {
+            let id = parse_id(&id)?;
+            if text.is_empty() {
+                let t = db.get_task(id)?;
+                ctx.print(&serde_json::json!({"task": id, "deploy_notes": t.deploy_notes, "release": t.release}), || {
+                    if t.deploy_notes.trim().is_empty() { format!("CR-{id} has no deploy notes") } else { t.deploy_notes.clone() }
+                });
+            } else {
+                let notes = if text.len() == 1 && text[0] == "-" { read_stdin()? } else { text.join(" ") };
+                db.set_deploy_notes(id, notes.trim(), me)?;
+                println!("deploy notes saved on CR-{id}");
+            }
+        }
+        Cmd::Sql { id, action, path } => {
+            let t = db.get_task(parse_id(&id)?)?;
+            match (action.as_deref(), path) {
+                (None, _) => {
+                    let scripts = release::scripts_for(db, &t)?;
+                    if scripts.is_empty() {
+                        println!("no SQL scripts on CR-{0} (mention a .sql path, commit one with CR-{0} in the message, or `cr sql {0} add <path>`)", t.id);
+                    }
+                    for s in scripts {
+                        println!("{}", s.label);
+                    }
+                }
+                (Some(act @ ("add" | "rm")), Some(p)) => {
+                    let base = refs::base_dir(db, &t);
+                    let abs = if p.starts_with('/') { PathBuf::from(&p) } else { std::env::current_dir()?.join(&p) };
+                    let stored = base.as_ref().and_then(|b| abs.strip_prefix(b).ok()).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|| abs.to_string_lossy().to_string());
+                    if act == "add" && !abs.is_file() {
+                        bail!("{} isn't a file", abs.display());
+                    }
+                    db.set_sql(t.id, &stored, act == "rm")?;
+                    println!("{} {stored} {} CR-{}", if act == "rm" { "excluded" } else { "added" }, if act == "rm" { "from" } else { "to" }, t.id);
+                }
+                _ => bail!("usage: cr sql <id> [add|rm <path>]"),
+            }
+        }
+        Cmd::Release { cmd } => release_cmd(ctx, cmd.unwrap_or(ReleaseCmd::Show { name: None }))?,
         Cmd::Test { id, message } => {
             let id = parse_id(&id)?;
             tester::queue(db, id, message.as_deref(), me)?;
@@ -684,7 +775,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             let t = db.claim(parse_id(&id)?, me, force)?;
             ctx.print(&t, || format!("claimed {}", ctx.st.task_line(&t, false)));
         }
-        Cmd::Release { id, force } => {
+        Cmd::Unclaim { id, force } => {
             let id = parse_id(&id)?;
             db.release(id, me, force)?;
             ctx.print(&serde_json::json!({"released": id}), || format!("released CR-{id}"));
@@ -1152,6 +1243,98 @@ fn trigger_cmd(ctx: &Ctx, cmd: TriggerCmd) -> Result<()> {
     Ok(())
 }
 
+fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd) -> Result<()> {
+    let db = &ctx.db;
+    let me = ctx.actor.as_str();
+    let pick = |name: Option<String>| -> Result<db::Release> {
+        match name {
+            Some(n) => db.release_by_name(&n),
+            None => db.open_release(),
+        }
+    };
+    match cmd {
+        ReleaseCmd::Show { name } => {
+            let p = release::plan(db, pick(name)?)?;
+            if ctx.json {
+                let sql: Vec<_> = p.scripts.iter().map(|s| serde_json::json!({"task": s.task, "path": s.label})).collect();
+                println!("{}", serde_json::to_string(&serde_json::json!({"release": p.release, "tasks": p.tasks, "sql": sql, "warnings": p.warnings, "transactional": p.transactional}))?);
+                return Ok(());
+            }
+            println!(
+                "{} {} · {} ticket(s) · {} SQL script(s)",
+                ctx.st.paint("1;31", &format!("📦 release {}", p.release.name)),
+                ctx.st.paint("2", &format!("({})", p.release.status)),
+                p.tasks.len(),
+                p.scripts.len()
+            );
+            for t in &p.tasks {
+                let n = p.scripts.iter().filter(|s| s.task == t.id).count();
+                let extra: Vec<String> = [(n > 0).then(|| format!("{n} sql")), (!t.deploy_notes.trim().is_empty()).then(|| "notes".to_string())].into_iter().flatten().collect();
+                let tail = if extra.is_empty() { String::new() } else { ctx.st.paint("33", &format!("  [{}]", extra.join(", "))) };
+                println!("{}{tail}", ctx.st.task_line(t, true));
+            }
+            for w in &p.warnings {
+                println!("{}", ctx.st.paint("33", &format!("⚠ {w}")));
+            }
+            if p.tasks.is_empty() {
+                println!("empty: approved tickets (y on the board, `cr approve`) land here");
+            }
+        }
+        ReleaseCmd::Ls => {
+            for r in db.releases(None)? {
+                let shipped = r.shipped_at.as_deref().map(|s| format!("shipped {}", &s[..10])).unwrap_or_default();
+                println!("{:<14} {:<8} {:>3} ticket(s)  {}", r.name, r.status, r.tickets, ctx.st.paint("2", &shipped));
+            }
+        }
+        ReleaseCmd::Add { ids } => {
+            let r = db.open_release()?;
+            for id in ids {
+                let id = parse_id(&id)?;
+                db.release_add(id, r.id, me)?;
+                println!("CR-{id} → release {}", r.name);
+            }
+        }
+        ReleaseCmd::Rm { ids } => {
+            for id in ids {
+                let id = parse_id(&id)?;
+                db.release_remove(id, me)?;
+                println!("CR-{id} removed from its release");
+            }
+        }
+        ReleaseCmd::Build { name, out, plain } => {
+            let p = release::plan(db, pick(name)?)?;
+            let dir = out.unwrap_or_else(|| release::out_dir(&p.release));
+            let (sql, notes) = release::build(db, &p, &dir, !plain)?;
+            println!(
+                "📦 release {}: {} ticket(s), {} SQL script(s){}",
+                p.release.name,
+                p.tasks.len(),
+                p.scripts.len(),
+                if p.transactional { ", one transaction" } else { ", NOT one transaction" }
+            );
+            println!("   master SQL: {}", sql.display());
+            println!("   runbook:    {}", notes.display());
+            for w in &p.warnings {
+                println!("{}", ctx.st.paint("33", &format!("   ⚠ {w}")));
+            }
+        }
+        ReleaseCmd::Ship { message } => {
+            let p = release::plan(db, db.open_release()?)?;
+            if p.tasks.is_empty() {
+                bail!("the open release is empty");
+            }
+            release::ship(db, &p, me, message.as_deref().unwrap_or(""))?;
+            println!("🚢 release {} marked shipped ({} tickets). The next approval starts a new one.", p.release.name, p.tasks.len());
+        }
+        ReleaseCmd::Rename { name } => {
+            let r = db.open_release()?;
+            db.rename_release(r.id, &name)?;
+            println!("release {} → {name}", r.name);
+        }
+    }
+    Ok(())
+}
+
 fn bar(pct: u32) -> String {
     let filled = (pct.min(100) as usize * 20) / 100;
     format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled))
@@ -1214,6 +1397,7 @@ All my work is tracked in **Code Red**, a local ticket system driven by the `cr`
 - Leave decisions, findings and dead ends as `cr comment <id> "..."`. Future agents read those.
 - Before fixing a bug, `cr search "<words>"` to find related past tickets, then comment on the old ticket.
 - Before `cr review <id>`, write a test plan: `cr testplan <id> -` (unit tests, Playwright UI steps + expected results, manual checks).
+- If prod needs anything (SQL migrations as committed .sql files, env/config, manual steps), write deploy notes: `cr deploynotes <id> -`. Never apply SQL to shared databases yourself.
 - "Hand CR-12 to an agent" → `cr assign 12` (add `-w` for its own git worktree, `-m "..."` for instructions). It runs detached; comments steer it, `cr chat 12` opens its session live.
 - Never `git push` unless the human explicitly asks: they review and push in batches (CI pipelines).
 - Never work a ticket someone else has claimed. Don't mark tickets done unless the work is actually finished.

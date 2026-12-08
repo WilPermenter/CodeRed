@@ -115,6 +115,9 @@ fn card<'a>(t: &Task, w: usize, me: &str, show_project: bool) -> ListItem<'a> {
         _ if !t.test_plan.trim().is_empty() && t.status == "review" => head.push(Span::styled(" 📋", Style::new().fg(DIM))),
         _ => {}
     }
+    if t.release.is_some() && t.status == "done" {
+        head.push(Span::styled(" 📦", Style::new().fg(DIM)));
+    }
     lines.push(Line::from(head));
     let title_style = if t.status == "done" { Style::new().fg(DIM) } else { Style::new() };
     for l in wrap(&t.title, w, 3) {
@@ -153,6 +156,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Input(kind) => draw_input(f, app, kind, area),
         Mode::Files => draw_files(f, app, area),
         Mode::ConfirmTest => draw_confirm_test(f, app, area),
+        Mode::Release => draw_release(f, app, area),
         Mode::Board => {}
     }
 }
@@ -314,7 +318,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
     let keys: &[(&str, &str)] = match app.mode {
         Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("o", "chat"), ("A", "agent"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
-        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("f", "files"), ("D", "diff"), ("y", "approve"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
+        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("f", "files"), ("D", "diff"), ("y", "approve"), ("R", "release"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
     };
     let mut spans = vec![];
     for (k, d) in keys {
@@ -388,6 +392,19 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::styled(format!("  {l}"), Style::new().fg(Color::Rgb(86, 182, 194))));
         }
     }
+    if !t.deploy_notes.trim().is_empty() || t.release.is_some() || t.status == "review" {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("DEPLOY NOTES  (N edit · R release)", Style::new().fg(DIM).bold()),
+            t.release.as_ref().map(|r| Span::styled(format!("  📦 {r}"), Style::new().fg(Color::Rgb(229, 192, 123)).bold())).unwrap_or_default(),
+        ]));
+        if t.deploy_notes.trim().is_empty() {
+            lines.push(Line::styled("  (none: nothing special for prod)", Style::new().fg(DIM).italic()));
+        }
+        for l in t.deploy_notes.lines() {
+            lines.push(Line::styled(format!("  {l}"), Style::new().fg(Color::Rgb(229, 192, 123))));
+        }
+    }
     if !app.files.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::styled("FILES  (1-9 opens in your editor, f for the list)", Style::new().fg(DIM).bold()));
@@ -430,6 +447,7 @@ fn draw_input(f: &mut Frame, app: &mut App, kind: InputKind, area: Rect) {
         }
         InputKind::Block => format!(" why is CR-{} blocked? ", app.selected().map(|t| t.id).unwrap_or(0)),
         InputKind::Filter => " filter (esc clears) ".into(),
+        InputKind::DeployNotes => format!(" deploy notes for CR-{} (SQL files · env/config · manual steps · order · rollback) ", app.selected().map(|t| t.id).unwrap_or(0)),
         InputKind::TestPlan => format!(" test plan for CR-{} (unit tests · Playwright steps → expected · manual checks) ", app.selected().map(|t| t.id).unwrap_or(0)),
     };
     let hint = if multi { " Ctrl+S send · Enter new line · Ctrl+E edit in $EDITOR · Esc keep draft " } else { " Enter ok · Esc cancel " };
@@ -457,6 +475,51 @@ fn draw_input(f: &mut Frame, app: &mut App, kind: InputKind, area: Rect) {
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(visible).block(block), r);
     f.set_cursor_position((r.x + 1 + col as u16, r.y + 1 + (row - app.tb.scroll) as u16));
+}
+
+fn draw_release(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.release_plan else { return };
+    let yellow = Color::Rgb(229, 192, 123);
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled(format!("{} ticket(s) · {} SQL script(s) · ", p.tasks.len(), p.scripts.len()), Style::new().fg(Color::Gray)),
+            if p.scripts.is_empty() { Span::raw("") } else if p.transactional { Span::styled("one transaction", Style::new().fg(Color::Rgb(152, 195, 121))) } else { Span::styled("NOT one transaction", Style::new().fg(RED).bold()) },
+        ]),
+        Line::raw(""),
+    ];
+    if p.tasks.is_empty() {
+        lines.push(Line::styled("Empty. Approved tickets (y) land here.", Style::new().fg(DIM).italic()));
+    }
+    for t in &p.tasks {
+        let scripts: Vec<&crate::release::Script> = p.scripts.iter().filter(|s| s.task == t.id).collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!("CR-{:<5}", t.id), Style::new().bold()),
+            Span::styled(format!("{:<14}", t.project), Style::new().fg(DIM)),
+            Span::raw(t.title.clone()),
+            if t.status != "done" { Span::styled(format!("  ({})", t.status), Style::new().fg(yellow)) } else { Span::raw("") },
+            if t.deploy_notes.trim().is_empty() { Span::raw("") } else { Span::styled("  📝 notes", Style::new().fg(Color::Rgb(86, 182, 194))) },
+        ]));
+        for s in scripts {
+            lines.push(Line::styled(format!("        🗄  {}", s.label), Style::new().fg(Color::Rgb(97, 175, 239))));
+        }
+    }
+    if !p.warnings.is_empty() {
+        lines.push(Line::raw(""));
+        for w in &p.warnings {
+            lines.push(Line::styled(format!("⚠ {w}"), Style::new().fg(yellow)));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("files go to {}", crate::release::out_dir(&p.release).display()), Style::new().fg(DIM)));
+    let h = (lines.len() as u16 + 2).clamp(10, area.height.saturating_sub(4));
+    let r = popup(area, (area.width * 8 / 10).max(70), h);
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(RED))
+        .title(Span::styled(format!(" 📦 release {} ", p.release.name), Style::new().bold()))
+        .title_bottom(Line::styled(" b build · o open master SQL · n open runbook · S S mark shipped · esc ", Style::new().fg(DIM)));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), r);
 }
 
 fn draw_confirm_test(f: &mut Frame, app: &App, area: Rect) {
@@ -529,6 +592,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("K", "stop this agent now (paused; A resumes)"),
         ("Review", ""),
         ("T", "edit the ticket's test plan"),
+        ("N", "edit the ticket's deploy notes (SQL, config, manual steps)"),
+        ("R", "release: tickets, master SQL script, runbook, mark shipped"),
         ("t", "review the plan, then start a testing agent (unit + Playwright)"),
         ("D", "diff: the ticket's commits, or its worktree branch"),
         ("y", "approve: done + merge worktree branch + wrap up agent"),

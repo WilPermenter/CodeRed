@@ -89,6 +89,25 @@ You review it, then decide whether it's worth running:
 Bot comments (testers, review triggers, git) never wake a dev agent. To send failures back, comment yourself, e.g. "fix the test failures above".
 CLI: `cr testplan 12`, `cr test 12 [-m "only the login flow"]`.
 
+## Releases and deploy notes
+
+Each ticket can carry **deploy notes** for prod: SQL to run, env/config changes, manual steps, ordering, rollback.
+Agents write them before review (`cr deploynotes 12 -`), and `N` on the board edits them.
+
+**SQL scripts are found automatically**: `.sql` files mentioned in the ticket or its notes, or changed by commits
+that reference it (`CR-12` in the message, no hook needed). Adjust with `cr sql 12 add <path>` / `cr sql 12 rm <path>`.
+
+Approving a ticket (`y`) puts it in the **open release**. One release can span repos. `R` on the board (or `cr release`) shows it:
+- **build** writes `~/.codered/releases/<name>/release.sql` and `RELEASE.md`. `release.sql` is one master script with every
+  ticket's SQL in order, a header per file, `\set ON_ERROR_STOP on`, and a single BEGIN/COMMIT so a failure rolls everything back.
+  `RELEASE.md` is the runbook: back up → run the master SQL → push each repo (with its ↑N) → per-ticket steps → mark shipped.
+- **warnings**: `DROP TABLE/COLUMN`, `TRUNCATE` → back up first. `CONCURRENTLY`, `ALTER TYPE … ADD VALUE`, or a script with
+  its own BEGIN/COMMIT → the master script is *not* wrapped in a transaction, and it says so.
+- **ship** marks the release deployed and stamps every ticket "🚢 released in …". The next approval starts a new release.
+
+CLI: `cr release [show|ls|add|rm|build [--plain] [--out DIR]|ship|rename v1.4]`.
+(Giving up a claim on a ticket is now `cr unclaim`.)
+
 ## Review and pushing
 
 When an agent is done it moves the ticket to Review. On the board:
@@ -124,7 +143,7 @@ Multi-line. Enter adds a new line, Ctrl+S sends, Ctrl+E opens the text in your e
 ## Board keys
 
 `h j k l` move · `H L` move ticket between columns · `Enter` open · `a` add · `s` start · `d` done · `b` block ·
-`c` comment · `f` files · `K` stop agent · `!!` kill switch · `A` assign agent (`W` in a worktree) · `o` open agent chat · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
+`c` comment · `N` deploy notes · `R` release · `f` files · `K` stop agent · `!!` kill switch · `A` assign agent (`W` in a worktree) · `o` open agent chat · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
 
 ## Agents
 

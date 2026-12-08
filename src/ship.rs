@@ -71,17 +71,8 @@ pub fn diff_command(db: &Db, t: &Task) -> Result<Command> {
         cmd.args(["diff", "--stat", "-p", &format!("HEAD...{branch}")]);
         return Ok(cmd);
     }
-    let mut hashes: Vec<String> = db.links(t.id)?.into_iter().filter(|l| l.kind == "commit").map(|l| l.reference).collect();
+    let hashes = ticket_commits(db, t, &repo)?;
     let tag = format!("CR-{}", t.id);
-    let log = git(&repo, &["log", "--all", "--format=%H%x00%s%x00%b%x1e", &format!("--grep={tag}")]).unwrap_or_default();
-    for entry in log.split('\x1e') {
-        let mut parts = entry.trim().splitn(2, '\0');
-        let (Some(hash), Some(msg)) = (parts.next(), parts.next()) else { continue };
-        // --grep CR-1 also matches CR-12: keep exact references only.
-        if crate::git::refs_in_message(msg).iter().any(|(id, _)| *id == t.id) && !hashes.iter().any(|h| h == hash) {
-            hashes.push(hash.to_string());
-        }
-    }
     if hashes.is_empty() {
         bail!("no commits for CR-{} yet (none linked, none mention {tag})", t.id);
     }
@@ -91,6 +82,22 @@ pub fn diff_command(db: &Db, t: &Task) -> Result<Command> {
     let ordered: Vec<String> = git(&repo, &args).map(|o| o.lines().map(String::from).collect()).unwrap_or_else(|_| hashes.clone());
     cmd.args(["show", "--stat", "-p"]).args(ordered);
     Ok(cmd)
+}
+
+/// Commits for a ticket: linked ones plus any whose message references it (no hook needed).
+pub fn ticket_commits(db: &Db, t: &Task, repo: &str) -> Result<Vec<String>> {
+    let mut hashes: Vec<String> = db.links(t.id)?.into_iter().filter(|l| l.kind == "commit").map(|l| l.reference).collect();
+    let tag = format!("CR-{}", t.id);
+    let log = git(repo, &["log", "--all", "--format=%H%x00%s%x00%b%x1e", &format!("--grep={tag}")]).unwrap_or_default();
+    for entry in log.split('\x1e') {
+        let mut parts = entry.trim().splitn(2, '\0');
+        let (Some(hash), Some(msg)) = (parts.next(), parts.next()) else { continue };
+        // --grep CR-1 also matches CR-12: keep exact references only.
+        if crate::git::refs_in_message(msg).iter().any(|(id, _)| *id == t.id) && !hashes.iter().any(|h| h == hash) {
+            hashes.push(hash.to_string());
+        }
+    }
+    Ok(hashes)
 }
 
 // ----- approve -----
@@ -128,6 +135,9 @@ pub fn approve(db: &Db, id: i64, me: &str, note: Option<&str>) -> Result<String>
         }
         Ok(())
     })?;
+    let rel = db.open_release()?;
+    db.release_add(id, rel.id, me)?;
+    msgs.push(format!("→ release {}", rel.name));
     if policy(db, &t.project) == "on-approve" {
         msgs.push(push(&repo)?);
     } else if let Some((n, branch)) = unpushed(&repo).filter(|(n, _)| *n > 0) {

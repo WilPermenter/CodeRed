@@ -75,7 +75,12 @@ fn looks_like_path(p: &str) -> bool {
 
 pub fn find(db: &Db, t: &Task, comments: &[Comment], links: &[Link]) -> Vec<FileRef> {
     let Some(base) = base_dir(db, t) else { return vec![] };
-    let mut texts: Vec<(String, &str)> = vec![("title".into(), t.title.as_str()), ("body".into(), t.body.as_str())];
+    let mut texts: Vec<(String, &str)> = vec![
+        ("title".into(), t.title.as_str()),
+        ("body".into(), t.body.as_str()),
+        ("deploy notes".into(), t.deploy_notes.as_str()),
+        ("test plan".into(), t.test_plan.as_str()),
+    ];
     for c in comments {
         texts.push((c.author.clone(), c.body.as_str()));
     }
@@ -117,9 +122,24 @@ pub fn find(db: &Db, t: &Task, comments: &[Comment], links: &[Link]) -> Vec<File
             }
         }
     }
-    for l in links.iter().filter(|l| l.kind == "commit") {
-        let short: String = l.reference.chars().take(7).collect();
-        for f in git_lines(&base, &["show", "--name-only", "--format=", &l.reference]).into_iter().take(25) {
+    for (p, excluded) in db.sql_entries(t.id).unwrap_or_default() {
+        let abs = if p.starts_with('/') { PathBuf::from(&p) } else { base.join(&p) };
+        if !excluded && abs.is_file() {
+            let rel = abs.strip_prefix(&base).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.clone());
+            push(&mut out, rel, abs, None, None, "sql");
+        }
+    }
+    let mut commits: Vec<String> = links.iter().filter(|l| l.kind == "commit").map(|l| l.reference.clone()).collect();
+    if let Ok(found) = crate::ship::ticket_commits(db, t, &base.to_string_lossy()) {
+        for h in found {
+            if !commits.contains(&h) {
+                commits.push(h);
+            }
+        }
+    }
+    for hash in &commits {
+        let short: String = hash.chars().take(7).collect();
+        for f in git_lines(&base, &["show", "--name-only", "--format=", hash]).into_iter().take(25) {
             let abs = base.join(&f);
             if abs.is_file() {
                 push(&mut out, f, abs, None, None, &format!("commit {short}"));

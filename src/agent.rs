@@ -25,7 +25,7 @@ How to communicate:
 - Needs a real conversation (design decision, unclear scope, more than a couple of sentences): `cr chat-request {id} \"topic\"`, then end your run. The human will open this session interactively.
 - When resumed, the new comments are in the message itself. Don't re-read the ticket unless you need something else from it.
 
-Work rules: commit with \"CR-{id}\" in the message. Never `git push`: the human reviews and pushes in batches. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished, write a test plan with `cr testplan {id} -` (text on stdin): which unit tests to run or add, Playwright UI scenarios if the change touches the web UI (steps + expected result), and anything that needs a human eye. Keep it proportionate to the change. Then run `cr review {id}` (or `cr done {id}` if trivial).";
+Work rules: commit with \"CR-{id}\" in the message. Never `git push`: the human reviews and pushes in batches. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished, write a test plan with `cr testplan {id} -` (text on stdin): which unit tests to run or add, Playwright UI scenarios if the change touches the web UI (steps + expected result), and anything that needs a human eye. Keep it proportionate to the change. If production needs anything for this change, write deploy notes with `cr deploynotes {id} -`: SQL migration files to run (commit them to the repo and give their paths), env/config changes, manual steps, ordering constraints, rollback. Never apply SQL to shared databases yourself. Then run `cr review {id}` (or `cr done {id}` if trivial).";
 
 pub fn agent_name(id: i64) -> String {
     format!("agent-{id}")
