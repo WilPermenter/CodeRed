@@ -121,12 +121,25 @@ pub fn assign(db: &Db, id: i64, worktree: bool, extra: &str, force: bool, me: &s
     Ok(Assigned { task: id, agent: name, session, cwd, started_watcher })
 }
 
+/// Path to the `cr` binary. A long-running board outlives reinstalls, and then
+/// /proc/self/exe reads "…/cr (deleted)": use the new file at that path, else `cr` on PATH.
+pub fn self_exe() -> std::path::PathBuf {
+    if let Ok(p) = std::env::current_exe() {
+        let s = p.to_string_lossy().to_string();
+        let path = PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s));
+        if path.is_file() {
+            return path;
+        }
+    }
+    PathBuf::from("cr")
+}
+
 /// Start the watcher in the background if none is alive. It runs agents and triggers.
 pub fn ensure_watcher(db: &Db) -> Result<bool> {
     if crate::watch::watcher_alive(db) {
         return Ok(false);
     }
-    let exe = std::env::current_exe()?;
+    let exe = self_exe();
     let log = std::fs::OpenOptions::new().create(true).append(true).open(Db::home().join("watch.log"))?;
     let mut cmd = Command::new(exe);
     cmd.args(["watch", "--quiet"]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);

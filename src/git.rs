@@ -56,7 +56,7 @@ pub fn install_hook() -> Result<PathBuf> {
     let dir = PathBuf::from(hooks);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("post-commit");
-    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let exe = crate::agent::self_exe().to_string_lossy().to_string();
     let line = format!("{HOOK_MARK}\n\"{exe}\" git-hook post-commit >/dev/null 2>&1 || cr git-hook post-commit >/dev/null 2>&1 || true\n");
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     if existing.contains(HOOK_MARK) {
