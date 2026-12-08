@@ -88,7 +88,7 @@ or `f` for the list. It uses `$CR_EDITOR`, then `$EDITOR`, then `hx`. From the s
 
 ## Usage meters
 
-The header shows your plan usage (the `/usage` numbers), refreshed every 10 minutes. `claude -p /usage` is answered
+The header shows your plan usage (the `/usage` numbers) with a countdown to each reset and a pace verdict: usage share ÷ time share, so 1.0× means you will hit exactly 100% at reset. Above 1.05× says slow down, below 0.85× says you have room to push, and an imminent session limit takes priority. Refreshed every 10 minutes and right after a reset. `claude -p /usage` is answered
 locally without a model call, so it costs no tokens. `cr usage` prints the detail.
 
 ## Comment box

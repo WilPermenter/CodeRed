@@ -173,11 +173,40 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     ]);
     let mut usage_spans: Vec<Span> = vec![];
     if let Some((meters, age)) = &app.usage {
-        for m in meters.iter().take(3) {
-            let c = if m.pct >= 85 { RED } else if m.pct >= 60 { Color::Rgb(229, 192, 123) } else { Color::Rgb(152, 195, 121) };
+        use crate::usage::{dur, Verdict};
+        let now = chrono::Utc::now().timestamp();
+        let (green, yellow) = (Color::Rgb(152, 195, 121), Color::Rgb(229, 192, 123));
+        let mut session_hits: Option<i64> = None;
+        let mut week = None;
+        for m in meters.iter().filter(|m| m.relevant()) {
+            let c = if m.pct >= 85 { RED } else if m.pct >= 60 { yellow } else { green };
             usage_spans.push(Span::styled(format!("{} ", m.short()), Style::new().fg(DIM)));
-            usage_spans.push(Span::styled(format!("{}% ", m.pct), Style::new().fg(c).bold()));
+            usage_spans.push(Span::styled(format!("{}%", m.pct), Style::new().fg(c).bold()));
+            match m.pace(now) {
+                Some(p) => {
+                    usage_spans.push(Span::styled(format!(" ⏳{}  ", dur(p.left_secs)), Style::new().fg(Color::Gray)));
+                    if m.short() == "session" {
+                        session_hits = p.hits_limit_in;
+                    } else {
+                        week = Some(p);
+                    }
+                }
+                None => usage_spans.push(Span::raw("  ")),
+            }
         }
+        // One verdict: an imminent session limit beats the weekly pace.
+        let chip = |text: String, bg: Color| Span::styled(text, Style::new().bg(bg).fg(Color::Black).bold());
+        if let Some(secs) = session_hits {
+            usage_spans.push(chip(format!(" 🔥 session limit in ~{} ", dur(secs)), RED));
+        } else if let Some(p) = week {
+            usage_spans.push(match (p.verdict, p.ratio) {
+                (Verdict::SlowDown, Some(r)) => chip(format!(" 🔥 {r:.1}× pace · slow down "), RED),
+                (Verdict::OnPace, _) => chip(" ✓ on pace ".into(), yellow),
+                (Verdict::SpeedUp, Some(r)) => chip(format!(" 🚀 {r:.1}× pace · room to push "), green),
+                _ => Span::styled("fresh week", Style::new().fg(DIM)),
+            });
+        }
+        usage_spans.push(Span::raw(" "));
         if *age > 2 * crate::usage::REFRESH_SECS {
             usage_spans.push(Span::styled("(stale) ", Style::new().fg(DIM)));
         }
@@ -194,7 +223,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Rgb(86, 182, 194)),
         ),
         Span::styled(" · ", Style::new().fg(DIM)),
-        if app.watcher { Span::styled("⚡ triggers on ", Style::new().fg(Color::Rgb(229, 192, 123))) } else { Span::styled("⚡ triggers off ", Style::new().fg(DIM)) },
+        if app.watcher { Span::styled("⚡on ", Style::new().fg(Color::Rgb(229, 192, 123))) } else { Span::styled("⚡off ", Style::new().fg(DIM)) },
     ]).collect::<Vec<_>>());
     let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(right.width() as u16)]).areas(Rect { height: 1, ..area });
     f.render_widget(Paragraph::new(left), l);

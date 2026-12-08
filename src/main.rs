@@ -273,6 +273,9 @@ enum Cmd {
     Usage {
         #[arg(long)]
         refresh: bool,
+        /// Include per-model meters (e.g. Fable)
+        #[arg(long)]
+        all: bool,
     },
     /// Detached agents and what they're doing
     Agents {
@@ -772,7 +775,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             let f = files.get(n.saturating_sub(1)).ok_or_else(|| anyhow!("CR-{} has {} file mention(s); see `cr files {}`", t.id, files.len(), t.id))?;
             refs::open(f, refs::base_dir(db, &t).as_deref())?;
         }
-        Cmd::Usage { refresh } => {
+        Cmd::Usage { refresh, all } => {
             let (meters, age) = match (refresh, usage::cached(db)) {
                 (false, Some((m, age))) if age < usage::REFRESH_SECS => (m, age),
                 _ => {
@@ -781,14 +784,44 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                     (m, 0)
                 }
             };
+            let meters: Vec<_> = meters.into_iter().filter(|m| all || m.relevant()).collect();
             ctx.print(&meters, || {
-                let mut s: String = meters
-                    .iter()
-                    .map(|m| {
-                        let code = if m.pct >= 85 { "31;1" } else if m.pct >= 60 { "33" } else { "32" };
-                        format!("{:<10} {} {:>3}%  {}\n", m.short(), ctx.st.paint(code, &bar(m.pct)), m.pct, ctx.st.paint("2", &m.resets.as_deref().map(|r| format!("resets {r}")).unwrap_or_default()))
-                    })
-                    .collect();
+                use usage::{dur, Verdict};
+                let now = chrono::Utc::now().timestamp();
+                let mut s = String::new();
+                for m in &meters {
+                    let code = if m.pct >= 85 { "31;1" } else if m.pct >= 60 { "33" } else { "32" };
+                    let pace = m.pace(now);
+                    let when = match (&pace, &m.resets) {
+                        (Some(p), Some(r)) => format!("resets in {} ({r})", dur(p.left_secs)),
+                        (None, Some(r)) => format!("resets {r}"),
+                        _ => String::new(),
+                    };
+                    s += &format!("{:<9} {} {:>3}%   {}\n", m.short(), ctx.st.paint(code, &bar(m.pct)), m.pct, ctx.st.paint("2", &when));
+                    let Some(p) = pace else { continue };
+                    let mut line = format!("{} of the window gone", format!("{:.0}%", p.elapsed * 100.0));
+                    match (p.verdict, p.ratio) {
+                        (Verdict::JustReset, _) => line += " · just reset, too early to judge pace",
+                        (v, Some(r)) => {
+                            let (code, word) = match v {
+                                Verdict::SlowDown => ("31;1", "slow down"),
+                                Verdict::OnPace => ("33", "on pace"),
+                                _ => ("32", "room to speed up"),
+                            };
+                            line += &format!(" · pace {} · {}", ctx.st.paint(code, &format!("{r:.2}×")), ctx.st.paint(code, word));
+                            if let Some(h) = p.hits_limit_in {
+                                line += &ctx.st.paint("31;1", &format!(" · at this rate you hit 100% in ~{}, {} before reset", dur(h), dur(p.left_secs - h)));
+                            } else if v == Verdict::SpeedUp {
+                                line += &format!(" · you could go ~{:.1}× faster and still make it", 1.0 / r);
+                            }
+                        }
+                        _ => {}
+                    }
+                    s += &format!("          {line}\n");
+                    if let (Some(left), Some(avg)) = (p.per_day_left, p.per_day_avg) {
+                        s += &format!("          budget {} for the rest of the week (you've averaged {avg:.0}%/day; an even split is 14%/day)\n", ctx.st.paint("1", &format!("{left:.0}%/day")));
+                    }
+                }
                 s += &ctx.st.paint("2", &format!("as of {} ago", fmt::ago(&chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - age, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default())));
                 s
             });

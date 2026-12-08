@@ -109,7 +109,22 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
         }
     }
     let human = std::env::var("USER").unwrap_or_default();
+    let exe = std::env::current_exe().ok();
+    let exe_mtime = |e: &Option<std::path::PathBuf>| e.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+    let started_mtime = exe_mtime(&exe);
     loop {
+        // `cr` was reinstalled: re-exec so the watcher never runs stale code. Agents keep running
+        // (own process groups) and the new process adopts them from the database.
+        #[cfg(unix)]
+        if started_mtime.is_some() && exe_mtime(&exe) != started_mtime && running.is_empty() {
+            use std::os::unix::process::CommandExt;
+            if !quiet {
+                eprintln!("↻ cr was updated, restarting the watcher");
+            }
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let err = Command::new(exe.as_ref().unwrap()).args(&args).exec();
+            eprintln!("watcher restart failed: {err}");
+        }
         db.meta_set("watch_heartbeat", &chrono::Utc::now().timestamp().to_string())?;
 
         // Reap finished runs.
