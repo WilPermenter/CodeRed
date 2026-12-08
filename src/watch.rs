@@ -28,8 +28,27 @@ pub fn render_prompt(tpl: &str, t: &Task) -> String {
         .replace("{epic}", t.epic.as_deref().unwrap_or("-"))
 }
 
+/// Is the process still running? A zombie (exited, not yet reaped) counts as gone.
 fn pid_alive(pid: i64) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // Format: "pid (comm) S ...": the state follows the last ')'.
+        Ok(stat) => stat.rsplit_once(')').map_or(true, |(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])),
+        Err(_) => false,
+    }
+}
+
+/// Has a run we only know by pid finished? After the watcher re-execs itself, the agents it
+/// started are still its children: reap them (otherwise they stay zombies forever) and keep
+/// their exit code. `None` = still running.
+fn reap_pid(pid: i64) -> Option<Option<i32>> {
+    #[cfg(unix)]
+    {
+        let mut status = 0;
+        if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == pid as libc::pid_t {
+            return Some(libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)));
+        }
+    }
+    (!pid_alive(pid)).then_some(None)
 }
 
 enum Handle {
@@ -105,10 +124,11 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
     let mut agents: Vec<AgentRun> = vec![];
     // Agent runs from a previous watcher: adopt live ones, settle finished ones.
     for r in db.open_agent_runs()? {
-        match r.pid.filter(|p| pid_alive(*p)) {
-            Some(p) => agents.push(AgentRun { run: r.id, task: r.task, handle: Handle::Pid(p), out: r.out, log: r.log, kind: r.kind }),
-            None if r.kind == "test" => tester::finish(db, r.id, r.task, None, r.out.as_deref(), r.log.as_deref())?,
-            None => agent::finish_run(db, r.id, r.task, None, r.out.as_deref(), r.log.as_deref())?,
+        let done = r.pid.map_or(Some(None), reap_pid);
+        match (done, r.pid) {
+            (None, Some(p)) => agents.push(AgentRun { run: r.id, task: r.task, handle: Handle::Pid(p), out: r.out, log: r.log, kind: r.kind }),
+            (code, _) if r.kind == "test" => tester::finish(db, r.id, r.task, code.flatten(), r.out.as_deref(), r.log.as_deref())?,
+            (code, _) => agent::finish_run(db, r.id, r.task, code.flatten(), r.out.as_deref(), r.log.as_deref())?,
         }
     }
     let human = std::env::var("USER").unwrap_or_default();
@@ -151,7 +171,7 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
         while i < agents.len() {
             let done: Option<Option<i32>> = match &mut agents[i].handle {
                 Handle::Child(c) => c.try_wait()?.map(|s| s.code()),
-                Handle::Pid(p) => (!pid_alive(*p)).then_some(None),
+                Handle::Pid(p) => reap_pid(*p),
             };
             if let Some(code) = done {
                 let a = agents.remove(i);
@@ -285,4 +305,29 @@ pub fn watcher_alive(db: &Db) -> bool {
         .flatten()
         .and_then(|h| h.parse::<i64>().ok())
         .map_or(false, |h| chrono::Utc::now().timestamp() - h < 10)
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    #[test]
+    fn adopted_child_is_reaped_not_left_as_a_zombie() {
+        // A child we only know by pid (as after a watcher re-exec) that has exited.
+        let pid = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap().id() as i64;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!pid_alive(pid), "an exited, unreaped child (zombie) must not count as running");
+        assert_eq!(reap_pid(pid), Some(Some(3)));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the zombie is gone");
+    }
+
+    #[test]
+    fn running_process_is_alive() {
+        let mut c = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = c.id() as i64;
+        assert!(pid_alive(pid));
+        assert_eq!(reap_pid(pid), None);
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
 }
