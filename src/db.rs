@@ -1159,6 +1159,12 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn open_trigger_pids(&self) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT pid FROM trigger_runs WHERE finished_at IS NULL AND pid IS NOT NULL")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn running_agent_pid(&self, task: i64) -> Result<Option<i64>> {
         Ok(self
             .conn

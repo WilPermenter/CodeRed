@@ -2,7 +2,7 @@ use super::{App, InputKind, Mode, COLS};
 use crate::db::{actor_label, claim_alive, Task};
 use crate::fmt::ago;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
@@ -93,6 +93,7 @@ fn card<'a>(t: &Task, w: usize, me: &str, show_project: bool) -> ListItem<'a> {
             "running" => (" 🤖 working", Style::new().fg(Color::Rgb(86, 182, 194))),
             "queued" => (" ⏳ starting", Style::new().fg(DIM)),
             "chatting" => (" 🗨 in chat", Style::new().fg(Color::Rgb(152, 195, 121))),
+            "paused" => (" ⏸ paused", Style::new().fg(RED).bold()),
             _ => (" 🤖 idle", Style::new().fg(DIM)),
         };
         head.push(Span::styled(txt, style));
@@ -142,6 +143,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Detail => draw_detail(f, app, area),
         Mode::Help => draw_help(f, area),
         Mode::Input(kind) => draw_input(f, app, kind, area),
+        Mode::Files => draw_files(f, app, area),
         Mode::Board => {}
     }
 }
@@ -169,7 +171,22 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(" (e)", Style::new().fg(DIM)),
         if app.filter.is_empty() { Span::raw("") } else { Span::styled(format!("   filter “{}”", app.filter), Style::new().fg(Color::Rgb(229, 192, 123))) },
     ]);
-    let right = Line::from(vec![
+    let mut usage_spans: Vec<Span> = vec![];
+    if let Some((meters, age)) = &app.usage {
+        for m in meters.iter().take(3) {
+            let c = if m.pct >= 85 { RED } else if m.pct >= 60 { Color::Rgb(229, 192, 123) } else { Color::Rgb(152, 195, 121) };
+            usage_spans.push(Span::styled(format!("{} ", m.short()), Style::new().fg(DIM)));
+            usage_spans.push(Span::styled(format!("{}% ", m.pct), Style::new().fg(c).bold()));
+        }
+        if *age > 2 * crate::usage::REFRESH_SECS {
+            usage_spans.push(Span::styled("(stale) ", Style::new().fg(DIM)));
+        }
+        usage_spans.push(Span::styled("· ", Style::new().fg(DIM)));
+    }
+    let mut right_spans = vec![if app.paused { Span::styled(" ⛔ AGENTS PAUSED (!) ", Style::new().bg(RED).fg(Color::White).bold()) } else { Span::raw("") }];
+    right_spans.push(Span::raw(" "));
+    right_spans.extend(usage_spans);
+    let right = Line::from(right_spans.into_iter().chain(vec![
         if attention > 0 { Span::styled(format!(" ❓ {attention} need you "), Style::new().bg(Color::Rgb(229, 192, 123)).fg(Color::Black).bold()) } else { Span::raw("") },
         Span::styled(format!(" {open} open · {doing} doing · "), Style::new().fg(DIM)),
         Span::styled(
@@ -178,7 +195,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(" · ", Style::new().fg(DIM)),
         if app.watcher { Span::styled("⚡ triggers on ", Style::new().fg(Color::Rgb(229, 192, 123))) } else { Span::styled("⚡ triggers off ", Style::new().fg(DIM)) },
-    ]);
+    ]).collect::<Vec<_>>());
     let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(right.width() as u16)]).areas(Rect { height: 1, ..area });
     f.render_widget(Paragraph::new(left), l);
     f.render_widget(Paragraph::new(right), r);
@@ -253,7 +270,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
     let keys: &[(&str, &str)] = match app.mode {
         Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("o", "chat"), ("A", "agent"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
-        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
+        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("A", "agent"), ("o", "chat"), ("f", "files"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
     };
     let mut spans = vec![];
     for (k, d) in keys {
@@ -309,6 +326,17 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(vec![Span::styled(format!("  {} ", l.kind), Style::new().fg(DIM)), Span::styled(r, Style::new().fg(Color::Rgb(229, 192, 123))), Span::raw(format!(" {}", l.note))]));
         }
     }
+    if !app.files.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("FILES  (1-9 opens in your editor, f for the list)", Style::new().fg(DIM).bold()));
+        for (i, r) in app.files.iter().enumerate().take(12) {
+            lines.push(Line::from(vec![
+                Span::styled(if i < 9 { format!("  [{}] ", i + 1) } else { "      ".into() }, Style::new().fg(Color::Rgb(229, 192, 123)).bold()),
+                Span::styled(r.label(), Style::new().fg(Color::Rgb(97, 175, 239))),
+                Span::styled(format!("  {}", r.source), Style::new().fg(DIM)),
+            ]));
+        }
+    }
     lines.push(Line::raw(""));
     lines.push(Line::styled(format!("COMMENTS ({})", comments.len()), Style::new().fg(DIM).bold()));
     for c in comments {
@@ -324,22 +352,72 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(status_color(&t.status)))
         .title(Span::styled(" ticket ", Style::new().bold()))
-        .title_bottom(Line::styled(" c comment · o chat · A agent · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
+        .title_bottom(Line::styled(" c comment · 1-9 open file · o chat · A agent · K stop · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), r);
 }
 
-fn draw_input(f: &mut Frame, app: &App, kind: InputKind, area: Rect) {
+fn draw_input(f: &mut Frame, app: &mut App, kind: InputKind, area: Rect) {
+    let multi = App::multiline(kind);
     let title = match kind {
         InputKind::Add => format!(" new ticket → {} in {}   ([p1] #tag @epic) ", COLS[app.col].to_uppercase(), app.target_project().unwrap_or_else(|| "?".into())),
-        InputKind::Comment => format!(" comment on CR-{} ", app.selected().map(|t| t.id).unwrap_or(0)),
+        InputKind::Comment => {
+            let t = app.selected();
+            let to = t.and_then(|t| t.agent.clone()).filter(|_| t.map_or(false, |t| t.agent_state.is_some()));
+            format!(" comment on CR-{}{} ", t.map(|t| t.id).unwrap_or(0), to.map(|a| format!(" → {a}")).unwrap_or_default())
+        }
         InputKind::Block => format!(" why is CR-{} blocked? ", app.selected().map(|t| t.id).unwrap_or(0)),
         InputKind::Filter => " filter (esc clears) ".into(),
     };
-    let r = popup(area, (area.width * 2 / 3).max(50), 3);
-    let block = Block::bordered().border_type(BorderType::Thick).border_style(Style::new().fg(RED)).title(Span::styled(title, Style::new().bold()));
+    let hint = if multi { " Ctrl+S send · Enter new line · Ctrl+E edit in $EDITOR · Esc keep draft " } else { " Enter ok · Esc cancel " };
+    let w = (area.width * 7 / 10).max(50).min(area.width);
+    let h = if multi { (area.height * 6 / 10).clamp(8, 24) } else { 3 };
+    let r = popup(area, w, h);
+    let inner_w = r.width.saturating_sub(2) as usize;
+    let inner_h = r.height.saturating_sub(2) as usize;
+    app.tb.width = inner_w.saturating_sub(1).max(1);
+    let (lines, row, col) = app.tb.layout();
+    if row < app.tb.scroll {
+        app.tb.scroll = row;
+    } else if row >= app.tb.scroll + inner_h {
+        app.tb.scroll = row + 1 - inner_h;
+    }
+    let visible: Vec<Line> = lines.iter().skip(app.tb.scroll).take(inner_h).map(|l| Line::raw(l.clone())).collect();
+    let mut block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(RED))
+        .title(Span::styled(title, Style::new().bold()))
+        .title_bottom(Line::styled(hint, Style::new().fg(DIM)));
+    if multi && lines.len() > inner_h {
+        block = block.title(Line::styled(format!(" {}/{} ", row + 1, lines.len()), Style::new().fg(DIM)).right_aligned());
+    }
     f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(Line::from(vec![Span::raw(app.input.clone()), Span::styled("█", Style::new().fg(RED).add_modifier(Modifier::SLOW_BLINK))])).block(block), r);
+    f.render_widget(Paragraph::new(visible).block(block), r);
+    f.set_cursor_position((r.x + 1 + col as u16, r.y + 1 + (row - app.tb.scroll) as u16));
+}
+
+fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
+    let items: Vec<ListItem> = app
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(if i < 9 { format!(" {} ", i + 1) } else { "   ".into() }, Style::new().fg(Color::Rgb(229, 192, 123)).bold()),
+                Span::styled(r.label(), Style::new().bold()),
+                Span::styled(format!("  {}", r.source), Style::new().fg(DIM)),
+            ]))
+        })
+        .collect();
+    let h = (items.len() as u16 + 2).min(area.height.saturating_sub(4)).max(4);
+    let r = popup(area, (area.width * 6 / 10).max(50), h);
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(RED))
+        .title(Span::styled(format!(" open in {} ", crate::refs::editor()), Style::new().bold()))
+        .title_bottom(Line::styled(" Enter/1-9 open · esc back ", Style::new().fg(DIM)));
+    f.render_widget(Clear, r);
+    f.render_stateful_widget(List::new(items).block(block).highlight_style(Style::new().bg(SEL_BG)).highlight_symbol("▌"), r, &mut app.files_state);
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
@@ -363,6 +441,12 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("A / W", "hand to a detached agent (W = in its own git worktree)"),
         ("c", "comment = message the agent (it resumes with only new comments)"),
         ("o / O", "open the agent's session live, like /resume (O interrupts it)"),
+        ("K", "stop this agent now (paused; A resumes)"),
+        ("! !", "KILL SWITCH: stop all agents + triggers (again to lift)"),
+        ("Files & usage", ""),
+        ("f", "files mentioned in the ticket → open in $EDITOR (hx)"),
+        ("1-9", "in the ticket view: open that file at its line"),
+        ("header", "plan usage like /usage, refreshed every 10 min (no tokens)"),
         ("View", ""),
         ("p", "cycle project (all → each)"),
         ("e", "cycle epic"),

@@ -3,6 +3,8 @@ mod bulk;
 mod db;
 mod fmt;
 mod git;
+mod refs;
+mod usage;
 mod tui;
 mod watch;
 
@@ -231,6 +233,21 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Stop an agent now (it's paused until resumed). --all is the kill switch for everything.
+    Stop {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resume a stopped agent, or lift the kill switch with --all
+    Resume {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// What to tell it (default: "Continue where you left off.")
+        #[arg(short, long)]
+        message: Option<String>,
+    },
     /// Take the ticket back from its detached agent
     Unassign { id: String },
     /// Open a ticket's agent session interactively (like /resume). It goes back to detached when you exit.
@@ -244,6 +261,19 @@ enum Cmd {
     Ask { id: String, text: Vec<String> },
     /// (agents) Ask the human to open an interactive chat, then end your run
     ChatRequest { id: String, text: Vec<String> },
+    /// Files mentioned in a ticket (body, comments, linked commits)
+    Files { id: String },
+    /// Open a file mentioned in a ticket in your editor ($CR_EDITOR / $EDITOR / hx)
+    Open {
+        id: String,
+        /// Which one (from `cr files`); default 1
+        n: Option<usize>,
+    },
+    /// Claude plan usage, same numbers as /usage (cached 10 min; free, no tokens)
+    Usage {
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Detached agents and what they're doing
     Agents {
         /// Set the flags passed to every agent's `claude` command
@@ -571,12 +601,14 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             let id = parse_id(&id)?;
             let cid = db.add_comment(id, me, body.trim())?;
             let t = db.get_task(id)?;
-            let to_agent = t.agent_state.is_some() && t.agent.as_deref() != Some(me) && t.agent_state.as_deref() != Some("chatting");
+            let to_agent = t.agent_state.is_some() && t.agent.as_deref() != Some(me) && !matches!(t.agent_state.as_deref(), Some("chatting") | Some("paused"));
             if to_agent {
                 agent::ensure_watcher(db)?;
             }
             ctx.print(&serde_json::json!({"comment_id": cid, "task_id": id}), || {
-                if to_agent { format!("commented on CR-{id}; {} will pick it up in a few seconds", t.agent.clone().unwrap_or_default()) } else { format!("commented on CR-{id}") }
+                if t.agent_state.as_deref() == Some("paused") {
+                    format!("commented on CR-{id}; its agent is paused, `cr resume {id}` to wake it")
+                } else if to_agent { format!("commented on CR-{id}; {} will pick it up in a few seconds", t.agent.clone().unwrap_or_default()) } else { format!("commented on CR-{id}") }
             });
         }
         Cmd::Claim { id, force } => {
@@ -699,6 +731,68 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             db.unassign_agent(id, me)?;
             println!("CR-{id} is yours again (the session is kept: `cr chat {id}` still opens it)");
         }
+        Cmd::Stop { id, all } => match (id, all) {
+            (_, true) => {
+                let n = agent::stop_all(db, me)?;
+                println!("⛔ kill switch on: stopped {n} running process(es). Nothing starts until `cr resume --all`.");
+            }
+            (Some(id), false) => {
+                let id = parse_id(&id)?;
+                let killed = agent::stop(db, id, me)?;
+                println!("⏸ agent-{id} {}. `cr resume {id}` to continue.", if killed { "stopped mid-run and paused" } else { "paused" });
+            }
+            (None, false) => bail!("give a ticket id, or --all for the kill switch"),
+        },
+        Cmd::Resume { id, all, message } => match (id, all) {
+            (_, true) => {
+                let n = agent::resume_all(db, me)?;
+                println!("▶ kill switch off; resumed {n} paused agent(s)");
+            }
+            (Some(id), false) => {
+                let id = parse_id(&id)?;
+                agent::resume(db, id, me, message.as_deref())?;
+                println!("▶ agent-{id} resuming");
+            }
+            (None, false) => bail!("give a ticket id, or --all to lift the kill switch"),
+        },
+        Cmd::Files { id } => {
+            let t = db.get_task(parse_id(&id)?)?;
+            let files = refs::find(db, &t, &db.comments(t.id)?, &db.links(t.id)?);
+            ctx.print(&files, || {
+                if files.is_empty() {
+                    return format!("no file mentions on CR-{}", t.id);
+                }
+                files.iter().enumerate().map(|(i, f)| format!("{:>2}  {}  {}\n", i + 1, f.label(), ctx.st.paint("2", &f.source))).collect()
+            });
+        }
+        Cmd::Open { id, n } => {
+            let t = db.get_task(parse_id(&id)?)?;
+            let files = refs::find(db, &t, &db.comments(t.id)?, &db.links(t.id)?);
+            let n = n.unwrap_or(1);
+            let f = files.get(n.saturating_sub(1)).ok_or_else(|| anyhow!("CR-{} has {} file mention(s); see `cr files {}`", t.id, files.len(), t.id))?;
+            refs::open(f, refs::base_dir(db, &t).as_deref())?;
+        }
+        Cmd::Usage { refresh } => {
+            let (meters, age) = match (refresh, usage::cached(db)) {
+                (false, Some((m, age))) if age < usage::REFRESH_SECS => (m, age),
+                _ => {
+                    let m = usage::fetch()?;
+                    usage::store(db, &m)?;
+                    (m, 0)
+                }
+            };
+            ctx.print(&meters, || {
+                let mut s: String = meters
+                    .iter()
+                    .map(|m| {
+                        let code = if m.pct >= 85 { "31;1" } else if m.pct >= 60 { "33" } else { "32" };
+                        format!("{:<10} {} {:>3}%  {}\n", m.short(), ctx.st.paint(code, &bar(m.pct)), m.pct, ctx.st.paint("2", &m.resets.as_deref().map(|r| format!("resets {r}")).unwrap_or_default()))
+                    })
+                    .collect();
+                s += &ctx.st.paint("2", &format!("as of {} ago", fmt::ago(&chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - age, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default())));
+                s
+            });
+        }
         Cmd::Chat { id, stop } => agent::open_chat(db, parse_id(&id)?, stop)?,
         Cmd::Ask { id, text } => {
             let id = parse_id(&id)?;
@@ -726,7 +820,8 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             }
             let ts = db.agent_tasks()?;
             ctx.print(&ts, || {
-                let mut s = format!(
+                let mut s = if agent::paused(db) { ctx.st.paint("41;97;1", " ⛔ KILL SWITCH ON: no agents will run (cr resume --all) ") + "\n" } else { String::new() };
+                s += &format!(
                     "watcher: {}   flags: {}\n",
                     if watch::watcher_alive(db) { ctx.st.paint("32", "running") } else { ctx.st.paint("2", "idle (starts automatically)") },
                     ctx.st.paint("2", &agent::flags(db))
@@ -742,6 +837,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                         "running" => ctx.st.paint("36", "working"),
                         "queued" => ctx.st.paint("2", "queued"),
                         "chatting" => ctx.st.paint("32", "in chat"),
+                        "paused" => ctx.st.paint("31", "⏸ paused"),
                         _ => ctx.st.paint("2", "idle"),
                     };
                     s += &format!("{:<8} {:<14} {}  {}\n", ctx.st.paint("1", &format!("CR-{}", t.id)), painted, t.title, ctx.st.paint("2", &format!("({})", t.project)));
@@ -940,6 +1036,11 @@ fn trigger_cmd(ctx: &Ctx, cmd: TriggerCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn bar(pct: u32) -> String {
+    let filled = (pct.min(100) as usize * 20) / 100;
+    format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled))
 }
 
 fn progress_bar(done: i64, total: i64, width: usize) -> String {

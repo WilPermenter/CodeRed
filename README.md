@@ -74,10 +74,31 @@ comments the agent hasn't seen: never the whole thread, never its own replies. A
 one run. The watcher starts itself in the background when needed (log: `~/.codered/watch.log`).
 Agent permissions come from `cr agents --flags "..."`. The default is `--permission-mode acceptEdits` with Read/Edit/Write/Grep/Glob/Bash.
 
+## Kill switch
+
+`K` on a card (or `cr stop 12`) interrupts that agent and pauses it. Comments won't wake it until `A` / `cr resume 12`.
+`!` twice (or `cr stop --all`) kills every running agent and trigger command, including the processes they started,
+and pauses everything. The header shows ⛔ AGENTS PAUSED until you press `!` twice again or run `cr resume --all`.
+
+## Files in tickets
+
+Paths mentioned in a ticket, its comments or its linked commits (`src/db.rs:142`, `` `util.rs` ``, `a.ts#L20`) are
+picked up when they're real files in the ticket's folder. In the ticket view press `1`-`9` to open one at its line,
+or `f` for the list. It uses `$CR_EDITOR`, then `$EDITOR`, then `hx`. From the shell: `cr files 12`, `cr open 12 2`.
+
+## Usage meters
+
+The header shows your plan usage (the `/usage` numbers), refreshed every 10 minutes. `claude -p /usage` is answered
+locally without a model call, so it costs no tokens. `cr usage` prints the detail.
+
+## Comment box
+
+Multi-line. Enter adds a new line, Ctrl+S sends, Ctrl+E opens the text in your editor, and Esc keeps the draft for next time.
+
 ## Board keys
 
 `h j k l` move · `H L` move ticket between columns · `Enter` open · `a` add · `s` start · `d` done · `b` block ·
-`c` comment · `A` assign agent (`W` in a worktree) · `o` open agent chat · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
+`c` comment · `f` files · `K` stop agent · `!!` kill switch · `A` assign agent (`W` in a worktree) · `o` open agent chat · `+ -` priority · `m` manual · `p` project · `e` epic · `/` filter · `v` activity · `?` help · `q` quit
 
 ## Agents
 

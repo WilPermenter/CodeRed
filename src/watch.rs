@@ -147,7 +147,8 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
         }
 
         // Agents with something new to do. Only unseen comments are sent, batched.
-        for t in db.agent_tasks()? {
+        let paused = agent::paused(db);
+        for t in if paused { vec![] } else { db.agent_tasks()? } {
             if running.len() + agents.len() >= max_parallel {
                 break;
             }
@@ -187,6 +188,9 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
         }
 
         let triggers: Vec<Trigger> = db.triggers()?.into_iter().filter(|t| t.enabled).collect();
+        if paused {
+            cursor = db.max_event_id()?; // kill switch on: status changes don't fire triggers
+        }
         'events: for ev in db.events(None, None, None, Some(cursor), 200)? {
             let (Some(ns), Some(tid)) = (ev.new_status.clone(), ev.task_id) else {
                 cursor = ev.id;

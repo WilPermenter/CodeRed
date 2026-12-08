@@ -206,7 +206,12 @@ pub fn finish_run(db: &Db, run: i64, task: i64, exit: Option<i32>, out_path: Opt
         }
     }
     let still_running = t.agent_state.as_deref() == Some("running");
-    if is_error || (exit.unwrap_or(0) != 0 && result.is_empty()) {
+    if t.agent_state.as_deref() == Some("paused") {
+        // Stopped on purpose: no failure comment. Post whatever it had said, if anything.
+        if !result.is_empty() {
+            db.add_comment(task, &agent, result)?;
+        }
+    } else if is_error || (exit.unwrap_or(0) != 0 && result.is_empty()) {
         let tail: String = log_path
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|l| l.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
@@ -228,6 +233,79 @@ pub fn finish_run(db: &Db, run: i64, task: i64, exit: Option<i32>, out_path: Opt
     // Its own reply is never news to it.
     db.mark_seen(task, db.max_comment_id(task)?)?;
     Ok(())
+}
+
+pub fn kill_group(pid: i64) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+    }
+}
+
+/// Global kill switch: while set, the watcher starts no agents and fires no triggers.
+pub fn paused(db: &Db) -> bool {
+    db.meta_get("agents_paused").ok().flatten().as_deref() == Some("1")
+}
+
+/// Interrupt one agent and pause it. Comments won't wake it until it's resumed.
+pub fn stop(db: &Db, id: i64, me: &str) -> Result<bool> {
+    let t = db.get_task(id)?;
+    let Some(state) = t.agent_state.as_deref() else { bail!("CR-{id} has no agent") };
+    let was_running = state == "running";
+    db.set_agent_state(id, Some("paused"))?; // first, so the reaper knows this was on purpose
+    if was_running {
+        if let Some(pid) = db.running_agent_pid(id)? {
+            kill_group(pid);
+        }
+    }
+    db.log(Some(id), me, "agent", if was_running { "stopped (killed mid-run)" } else { "paused" }, None)?;
+    Ok(was_running)
+}
+
+pub fn resume(db: &Db, id: i64, me: &str, msg: Option<&str>) -> Result<()> {
+    let t = db.get_task(id)?;
+    match t.agent_state.as_deref() {
+        None => bail!("CR-{id} has no agent (assign one with `cr assign {id}`)"),
+        Some("running") => bail!("agent-{id} is already running"),
+        _ => {}
+    }
+    db.set_agent_state(id, Some("idle"))?;
+    db.add_comment(id, me, msg.unwrap_or("Continue where you left off."))?;
+    ensure_watcher(db)?;
+    Ok(())
+}
+
+/// Kill switch: stop every running agent and trigger command, and pause everything.
+pub fn stop_all(db: &Db, me: &str) -> Result<usize> {
+    db.meta_set("agents_paused", "1")?;
+    let mut n = 0;
+    for t in db.agent_tasks()? {
+        if t.agent_state.as_deref() == Some("running") {
+            stop(db, t.id, me)?;
+            n += 1;
+        }
+    }
+    for pid in db.open_trigger_pids()? {
+        kill_group(pid);
+        n += 1;
+    }
+    db.log(None, me, "agent", &format!("KILL SWITCH: stopped {n} process(es), all agents paused"), None)?;
+    Ok(n)
+}
+
+/// Lift the kill switch; agents it stopped mid-run are resumed.
+pub fn resume_all(db: &Db, me: &str) -> Result<usize> {
+    db.meta_set("agents_paused", "0")?;
+    let mut n = 0;
+    for t in db.agent_tasks()? {
+        if t.agent_state.as_deref() == Some("paused") {
+            resume(db, t.id, me, None)?;
+            n += 1;
+        }
+    }
+    db.log(None, me, "agent", "kill switch lifted", None)?;
+    ensure_watcher(db)?;
+    Ok(n)
 }
 
 /// Open the ticket's session interactively (like /resume), then hand it back to detached mode.

@@ -1,6 +1,13 @@
 //! The kanban board. Live: it watches the database and redraws when any agent changes something.
 
+mod textbox;
 mod ui;
+
+use crate::refs::{self, FileRef};
+use crate::usage::{self, Meter};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use textbox::TextBox;
 
 use crate::bulk;
 use crate::db::{Comment, Db, Edit, Event, Filter, Link, NewTask, Task};
@@ -27,6 +34,14 @@ pub enum Mode {
     Detail,
     Input(InputKind),
     Help,
+    Files,
+}
+
+/// Things that need the real terminal: the board steps aside while they run.
+pub enum External {
+    Chat(i64, bool),
+    Open(FileRef, Option<PathBuf>),
+    EditText,
 }
 
 pub struct App {
@@ -41,7 +56,8 @@ pub struct App {
     pub col: usize,
     pub states: [ListState; 6],
     pub mode: Mode,
-    pub input: String,
+    pub tb: TextBox,
+    drafts: HashMap<(i64, u8), String>,
     pub filter: String,
     pub flash: Option<(String, Instant, bool)>,
     pub events: Vec<Event>,
@@ -49,7 +65,14 @@ pub struct App {
     pub detail_scroll: u16,
     pub detail: Option<(i64, Vec<Comment>, Vec<Link>)>,
     pub watcher: bool,
-    pending_chat: Option<(i64, bool)>,
+    pending: Option<External>,
+    pub files: Vec<FileRef>,
+    pub files_state: ListState,
+    files_base: Option<PathBuf>,
+    files_return: Mode,
+    pub usage: Option<(Vec<Meter>, i64)>,
+    pub paused: bool,
+    kill_armed: Option<Instant>,
     dv: i64,
     last_slow: Instant,
 }
@@ -70,10 +93,21 @@ pub fn run(db: Db, me: String, project: Option<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let mut terminal = ratatui::init();
+    let mut terminal = init_terminal();
     let res = app.run(&mut terminal);
-    ratatui::restore();
+    restore_terminal();
     res
+}
+
+fn init_terminal() -> DefaultTerminal {
+    let t = ratatui::init();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableBracketedPaste);
+    t
+}
+
+fn restore_terminal() {
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
+    ratatui::restore();
 }
 
 impl App {
@@ -91,7 +125,8 @@ impl App {
             col: 1,
             states: Default::default(),
             mode: Mode::Board,
-            input: String::new(),
+            tb: TextBox::default(),
+            drafts: HashMap::new(),
             filter: String::new(),
             flash: None,
             events: vec![],
@@ -99,7 +134,14 @@ impl App {
             detail_scroll: 0,
             detail: None,
             watcher: false,
-            pending_chat: None,
+            pending: None,
+            files: vec![],
+            files_state: ListState::default(),
+            files_base: None,
+            files_return: Mode::Board,
+            usage: None,
+            paused: false,
+            kill_armed: None,
             dv,
             last_slow: Instant::now(),
         };
@@ -117,21 +159,25 @@ impl App {
         loop {
             terminal.draw(|f| ui::draw(f, self))?;
             if event::poll(Duration::from_millis(400))? {
-                if let TermEvent::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press && self.on_key(k)? {
-                        return Ok(());
-                    }
-                    if let Some((id, stop)) = self.pending_chat.take() {
-                        // Hand the terminal to `claude --resume`, then come back to the board.
-                        ratatui::restore();
-                        let r = crate::agent::open_chat(&self.db, id, stop);
-                        *terminal = ratatui::init();
-                        terminal.clear()?;
-                        self.reload()?;
-                        match r {
-                            Ok(()) => self.say(format!("back from CR-{id}; its agent is detached again")),
-                            Err(e) => self.err(e),
+                match event::read()? {
+                    TermEvent::Key(k) if k.kind == KeyEventKind::Press => {
+                        if self.on_key(k)? {
+                            return Ok(());
                         }
+                    }
+                    TermEvent::Paste(text) => self.on_paste(&text),
+                    _ => {}
+                }
+                if let Some(ext) = self.pending.take() {
+                    restore_terminal();
+                    let r = self.run_external(ext);
+                    *terminal = init_terminal();
+                    terminal.clear()?;
+                    self.reload()?;
+                    match r {
+                        Ok(Some(msg)) => self.say(msg),
+                        Ok(None) => {}
+                        Err(e) => self.err(e),
                     }
                 }
             }
@@ -142,7 +188,42 @@ impl App {
                 self.reload()?;
             } else if self.last_slow.elapsed() > Duration::from_secs(5) {
                 self.last_slow = Instant::now();
-                self.watcher = watch::watcher_alive(&self.db);
+                self.refresh_slow();
+            }
+        }
+    }
+
+    /// Cheap status that changes without a DB write we'd notice: watcher, usage, kill switch.
+    fn refresh_slow(&mut self) {
+        self.watcher = watch::watcher_alive(&self.db);
+        self.paused = crate::agent::paused(&self.db);
+        usage::refresh_in_background(&self.db);
+        self.usage = usage::cached(&self.db);
+    }
+
+    /// Run something that owns the terminal (claude chat, editor). The board is suspended.
+    fn run_external(&mut self, ext: External) -> Result<Option<String>> {
+        match ext {
+            External::Chat(id, stop) => {
+                crate::agent::open_chat(&self.db, id, stop)?;
+                Ok(Some(format!("back from CR-{id}; its agent is detached again")))
+            }
+            External::Open(f, base) => {
+                refs::open(&f, base.as_deref())?;
+                Ok(None)
+            }
+            External::EditText => {
+                let dir = Db::home().join("tmp");
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!("comment-{}.md", std::process::id()));
+                std::fs::write(&path, self.tb.value())?;
+                let f = FileRef { path: path.to_string_lossy().into(), abs: path.clone(), line: None, col: None, source: String::new() };
+                let r = refs::open(&f, None);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let _ = std::fs::remove_file(&path);
+                r?;
+                self.tb.set(text.trim_end_matches('\n'));
+                Ok(Some("back from the editor: Ctrl+S to send".into()))
             }
         }
     }
@@ -168,10 +249,11 @@ impl App {
             self.select_id(id, false);
         }
         self.events = self.db.events(None, self.project.as_deref(), None, None, 40)?;
-        self.watcher = watch::watcher_alive(&self.db);
+        self.refresh_slow();
         if let Some((id, _, _)) = &self.detail {
             let id = *id;
             self.detail = Some((id, self.db.comments(id)?, self.db.links(id)?));
+            self.files_for_selected()?;
         }
         Ok(())
     }
@@ -282,6 +364,7 @@ impl App {
         match self.mode {
             Mode::Input(kind) => self.on_input(kind, k)?,
             Mode::Help => self.mode = Mode::Board,
+            Mode::Files => self.on_files(k),
             Mode::Detail => self.on_detail(k)?,
             Mode::Board => return self.on_board(k),
         }
@@ -339,11 +422,15 @@ impl App {
             KeyCode::Char('W') => self.assign_selected(true)?,
             KeyCode::Char('o') => self.chat_selected(false),
             KeyCode::Char('O') => self.chat_selected(true),
+            KeyCode::Char('K') => self.stop_selected()?,
+            KeyCode::Char('!') => self.kill_switch()?,
+            KeyCode::Char('f') => self.pick_files()?,
             KeyCode::Char('a') | KeyCode::Char('n') => self.begin_input(InputKind::Add),
             KeyCode::Char('c') if self.selected().is_some() => self.begin_input(InputKind::Comment),
             KeyCode::Char('b') if self.selected().is_some() => self.begin_input(InputKind::Block),
             KeyCode::Char('/') => {
-                self.input = self.filter.clone();
+                self.tb = TextBox::default();
+                self.tb.set(&self.filter.clone());
                 self.mode = Mode::Input(InputKind::Filter);
             }
             KeyCode::Char('p') => {
@@ -383,6 +470,9 @@ impl App {
             KeyCode::Char('o') => self.chat_selected(false),
             KeyCode::Char('O') => self.chat_selected(true),
             KeyCode::Char('A') => self.assign_selected(false)?,
+            KeyCode::Char('K') => self.stop_selected()?,
+            KeyCode::Char('f') => self.pick_files()?,
+            KeyCode::Char(c @ '1'..='9') => self.open_file(c as usize - '1' as usize),
             KeyCode::Char('s') => self.start_selected()?,
             KeyCode::Char('d') => self.set_selected_status("done")?,
             KeyCode::Char('H') | KeyCode::Char('<') => self.move_selected(-1)?,
@@ -395,35 +485,179 @@ impl App {
     }
 
     fn begin_input(&mut self, kind: InputKind) {
-        self.input.clear();
+        let draft = match kind {
+            InputKind::Comment | InputKind::Block => self.selected().and_then(|t| self.drafts.get(&(t.id, kind as u8)).cloned()),
+            _ => None,
+        };
+        self.tb = TextBox::default();
+        self.tb.set(&draft.unwrap_or_default());
         self.mode = Mode::Input(kind);
+    }
+
+    pub fn multiline(kind: InputKind) -> bool {
+        matches!(kind, InputKind::Comment | InputKind::Block)
+    }
+
+    fn draft_key(&self, kind: InputKind) -> Option<(i64, u8)> {
+        self.selected().map(|t| (t.id, kind as u8))
     }
 
     fn on_input(&mut self, kind: InputKind, k: KeyEvent) -> Result<()> {
         let back = if self.detail.is_some() { Mode::Detail } else { Mode::Board };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let submit = (ctrl && k.code == KeyCode::Char('s')) || (alt && k.code == KeyCode::Enter) || (k.code == KeyCode::Enter && !Self::multiline(kind));
+        if submit {
+            self.mode = back;
+            let text = self.tb.value();
+            if let Some(key) = self.draft_key(kind) {
+                self.drafts.remove(&key);
+            }
+            self.tb.clear();
+            return self.submit(kind, text.trim());
+        }
         match k.code {
             KeyCode::Esc => {
-                if kind == InputKind::Filter {
-                    self.filter.clear();
-                    self.rebuild();
+                match kind {
+                    InputKind::Filter => {
+                        self.filter.clear();
+                        self.rebuild();
+                    }
+                    InputKind::Comment | InputKind::Block => {
+                        if let Some(key) = self.draft_key(kind) {
+                            if self.tb.is_empty() {
+                                self.drafts.remove(&key);
+                            } else {
+                                self.drafts.insert(key, self.tb.value());
+                                self.say("draft kept; it'll be there when you reopen the box");
+                            }
+                        }
+                    }
+                    InputKind::Add => {}
                 }
                 self.mode = back;
             }
-            KeyCode::Enter => {
-                self.mode = back;
-                let text = std::mem::take(&mut self.input);
-                self.submit(kind, text.trim())?;
-            }
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.input.clear(),
-            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Char('e') if ctrl => self.pending = Some(External::EditText),
+            KeyCode::Char('u') if ctrl => self.tb.clear(),
+            KeyCode::Char('w') if ctrl => self.tb.delete_word(),
+            KeyCode::Backspace if ctrl || alt => self.tb.delete_word(),
+            KeyCode::Enter => self.tb.insert('\n'),
+            KeyCode::Backspace => self.tb.backspace(),
+            KeyCode::Delete => self.tb.delete(),
+            KeyCode::Left if ctrl || alt => self.tb.word_left(),
+            KeyCode::Right if ctrl || alt => self.tb.word_right(),
+            KeyCode::Left => self.tb.left(),
+            KeyCode::Right => self.tb.right(),
+            KeyCode::Up => self.tb.up(),
+            KeyCode::Down => self.tb.down(),
+            KeyCode::Home => self.tb.home(),
+            KeyCode::End => self.tb.end(),
+            KeyCode::Tab => self.tb.insert_str("  "),
+            KeyCode::Char(c) if !ctrl => self.tb.insert(c),
             _ => {}
         }
         if kind == InputKind::Filter && matches!(self.mode, Mode::Input(_)) {
-            self.filter = self.input.clone();
+            self.filter = self.tb.value();
             self.rebuild();
+        }
+        Ok(())
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        if let Mode::Input(kind) = self.mode {
+            if Self::multiline(kind) {
+                self.tb.insert_str(text);
+            } else {
+                self.tb.insert_str(&text.replace(['\n', '\r'], " "));
+            }
+            if kind == InputKind::Filter {
+                self.filter = self.tb.value();
+                self.rebuild();
+            }
+        }
+    }
+
+    // ----- files -----
+
+    fn files_for_selected(&mut self) -> Result<bool> {
+        let Some(t) = self.selected().cloned() else { return Ok(false) };
+        let (comments, links) = (self.db.comments(t.id)?, self.db.links(t.id)?);
+        self.files = refs::find(&self.db, &t, &comments, &links);
+        self.files_base = refs::base_dir(&self.db, &t);
+        Ok(!self.files.is_empty())
+    }
+
+    fn open_file(&mut self, i: usize) {
+        if let Some(f) = self.files.get(i).cloned() {
+            self.pending = Some(External::Open(f, self.files_base.clone()));
+        }
+    }
+
+    fn pick_files(&mut self) -> Result<()> {
+        if !self.files_for_selected()? {
+            self.say("no file mentions on this ticket");
+            return Ok(());
+        }
+        if self.files.len() == 1 {
+            self.open_file(0);
+        } else {
+            self.files_state.select(Some(0));
+            self.files_return = self.mode;
+            self.mode = Mode::Files;
+        }
+        Ok(())
+    }
+
+    fn on_files(&mut self, k: KeyEvent) {
+        let n = self.files.len();
+        let row = self.files_state.selected().unwrap_or(0);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('f') => self.mode = self.files_return,
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.files_state.select(Some((row + 1).min(n - 1))),
+            KeyCode::Up | KeyCode::Char('k') => self.files_state.select(Some(row.saturating_sub(1))),
+            KeyCode::Enter => {
+                self.mode = self.files_return;
+                self.open_file(row);
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                self.mode = self.files_return;
+                self.open_file(c as usize - '1' as usize);
+            }
+            _ => {}
+        }
+    }
+
+    // ----- kill switch -----
+
+    fn stop_selected(&mut self) -> Result<()> {
+        let Some(t) = self.selected().cloned() else { return Ok(()) };
+        self.act(t.id, |db, me| {
+            let killed = crate::agent::stop(db, t.id, me)?;
+            Ok(format!("⏸ agent-{} {}. A resumes it", t.id, if killed { "stopped mid-run" } else { "paused" }))
+        })
+    }
+
+    fn kill_switch(&mut self) -> Result<()> {
+        let armed = self.kill_armed.map_or(false, |at| at.elapsed() < Duration::from_secs(3));
+        if !armed {
+            self.kill_armed = Some(Instant::now());
+            self.flash = Some((
+                if self.paused { "press ! again to lift the kill switch and resume agents".into() } else { "⛔ press ! again to STOP ALL agents and triggers".into() },
+                Instant::now(),
+                true,
+            ));
+            return Ok(());
+        }
+        self.kill_armed = None;
+        let res = if self.paused {
+            crate::agent::resume_all(&self.db, &self.me).map(|n| format!("▶ kill switch off; resumed {n} agent(s)"))
+        } else {
+            crate::agent::stop_all(&self.db, &self.me).map(|n| format!("⛔ kill switch on: stopped {n} process(es)"))
+        };
+        self.reload()?;
+        match res {
+            Ok(m) => self.say(m),
+            Err(e) => self.err(e),
         }
         Ok(())
     }
@@ -470,6 +704,9 @@ impl App {
                     let body = text.to_string();
                     self.act(t.id, |db, me| {
                         db.add_comment(t.id, me, &body)?;
+                        if t.agent_state.as_deref() == Some("paused") {
+                            return Ok(format!("commented on CR-{}; its agent is paused (A to resume)", t.id));
+                        }
                         if t.agent_state.is_some() && t.agent_state.as_deref() != Some("chatting") {
                             crate::agent::ensure_watcher(db)?;
                             return Ok(format!("sent to {} (it resumes in a few seconds)", t.agent.clone().unwrap_or_default()));
@@ -496,6 +733,12 @@ impl App {
 
     fn assign_selected(&mut self, worktree: bool) -> Result<()> {
         let Some(t) = self.selected().cloned() else { return Ok(()) };
+        if t.agent_state.as_deref() == Some("paused") {
+            return self.act(t.id, |db, me| {
+                crate::agent::resume(db, t.id, me, None)?;
+                Ok(format!("▶ agent-{} resuming", t.id))
+            });
+        }
         self.act(t.id, |db, me| {
             let a = crate::agent::assign(db, t.id, worktree, "", false, me)?;
             Ok(format!("🤖 {} is on CR-{}{}. Comment (c) to steer it, o to chat", a.agent, t.id, if worktree { " in its own worktree" } else { "" }))
@@ -509,7 +752,7 @@ impl App {
         } else if t.agent_state.as_deref() == Some("running") && !stop {
             self.err(anyhow::anyhow!("agent-{} is mid-run. Wait, or press O to interrupt and chat", t.id));
         } else {
-            self.pending_chat = Some((t.id, stop));
+            self.pending = Some(External::Chat(t.id, stop));
         }
     }
 
@@ -536,6 +779,7 @@ impl App {
     fn open_detail(&mut self) -> Result<()> {
         let Some(id) = self.selected().map(|t| t.id) else { return Ok(()) };
         self.detail = Some((id, self.db.comments(id)?, self.db.links(id)?));
+        self.files_for_selected()?;
         self.detail_scroll = 0;
         self.mode = Mode::Detail;
         Ok(())
