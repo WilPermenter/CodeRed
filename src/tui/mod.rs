@@ -26,6 +26,7 @@ pub enum InputKind {
     Comment,
     Block,
     Filter,
+    TestPlan,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,6 +36,7 @@ pub enum Mode {
     Input(InputKind),
     Help,
     Files,
+    ConfirmTest,
 }
 
 /// Things that need the real terminal: the board steps aside while they run.
@@ -398,6 +400,7 @@ impl App {
             Mode::Input(kind) => self.on_input(kind, k)?,
             Mode::Help => self.mode = Mode::Board,
             Mode::Files => self.on_files(k),
+            Mode::ConfirmTest => self.on_confirm_test(k)?,
             Mode::Detail => self.on_detail(k)?,
             Mode::Board => return self.on_board(k),
         }
@@ -461,6 +464,8 @@ impl App {
             KeyCode::Char('D') => self.diff_selected(),
             KeyCode::Char('y') => self.approve_selected()?,
             KeyCode::Char('P') => self.push_focus(),
+            KeyCode::Char('T') if self.selected().is_some() => self.begin_input(InputKind::TestPlan),
+            KeyCode::Char('t') => self.confirm_test(),
             KeyCode::Char('a') | KeyCode::Char('n') => self.begin_input(InputKind::Add),
             KeyCode::Char('c') if self.selected().is_some() => self.begin_input(InputKind::Comment),
             KeyCode::Char('b') if self.selected().is_some() => self.begin_input(InputKind::Block),
@@ -510,6 +515,8 @@ impl App {
             KeyCode::Char('f') => self.pick_files()?,
             KeyCode::Char('D') => self.diff_selected(),
             KeyCode::Char('y') => self.approve_selected()?,
+            KeyCode::Char('T') => self.begin_input(InputKind::TestPlan),
+            KeyCode::Char('t') => self.confirm_test(),
             KeyCode::Char(c @ '1'..='9') => self.open_file(c as usize - '1' as usize),
             KeyCode::Char('s') => self.start_selected()?,
             KeyCode::Char('d') => self.set_selected_status("done")?,
@@ -525,6 +532,7 @@ impl App {
     fn begin_input(&mut self, kind: InputKind) {
         let draft = match kind {
             InputKind::Comment | InputKind::Block => self.selected().and_then(|t| self.drafts.get(&(t.id, kind as u8)).cloned()),
+            InputKind::TestPlan => self.selected().map(|t| self.drafts.get(&(t.id, kind as u8)).cloned().unwrap_or_else(|| t.test_plan.clone())),
             _ => None,
         };
         self.tb = TextBox::default();
@@ -533,7 +541,7 @@ impl App {
     }
 
     pub fn multiline(kind: InputKind) -> bool {
-        matches!(kind, InputKind::Comment | InputKind::Block)
+        matches!(kind, InputKind::Comment | InputKind::Block | InputKind::TestPlan)
     }
 
     fn draft_key(&self, kind: InputKind) -> Option<(i64, u8)> {
@@ -561,7 +569,7 @@ impl App {
                         self.filter.clear();
                         self.rebuild();
                     }
-                    InputKind::Comment | InputKind::Block => {
+                    InputKind::Comment | InputKind::Block | InputKind::TestPlan => {
                         if let Some(key) = self.draft_key(kind) {
                             if self.tb.is_empty() {
                                 self.drafts.remove(&key);
@@ -663,6 +671,44 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    // ----- testing -----
+
+    fn confirm_test(&mut self) {
+        let Some(t) = self.selected().cloned() else { return };
+        if t.test_plan.trim().is_empty() {
+            self.err(anyhow::anyhow!("CR-{} has no test plan yet. T to write one", t.id));
+            return;
+        }
+        if matches!(t.test_state.as_deref(), Some("queued") | Some("running")) {
+            self.say(format!("tester-{} is already {}", t.id, t.test_state.unwrap_or_default()));
+            return;
+        }
+        self.files_return = self.mode;
+        self.detail_scroll = if self.mode == Mode::Detail { self.detail_scroll } else { 0 };
+        self.mode = Mode::ConfirmTest;
+    }
+
+    fn on_confirm_test(&mut self, k: KeyEvent) -> Result<()> {
+        match k.code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                self.mode = self.files_return;
+                if let Some(t) = self.selected().cloned() {
+                    self.act(t.id, |db, me| {
+                        crate::tester::queue(db, t.id, None, me)?;
+                        Ok(format!("🧪 tester-{} starting; its report lands on the ticket", t.id))
+                    })?;
+                }
+            }
+            KeyCode::Char('T') | KeyCode::Char('e') => {
+                self.mode = self.files_return;
+                self.begin_input(InputKind::TestPlan);
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => self.mode = self.files_return,
+            _ => {}
+        }
+        Ok(())
     }
 
     // ----- review & push -----
@@ -792,6 +838,15 @@ impl App {
                             return Ok(format!("sent to {} (it resumes in a few seconds)", t.agent.clone().unwrap_or_default()));
                         }
                         Ok(format!("commented on CR-{}", t.id))
+                    })?;
+                }
+            }
+            InputKind::TestPlan => {
+                if let Some(t) = self.selected().cloned() {
+                    let plan = text.to_string();
+                    self.act(t.id, |db, me| {
+                        db.set_test_plan(t.id, &plan, me)?;
+                        Ok(format!("test plan saved on CR-{}. t to start the testing agent", t.id))
                     })?;
                 }
             }

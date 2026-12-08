@@ -117,7 +117,12 @@ CREATE TRIGGER comments_ad AFTER DELETE ON comments BEGIN
 END;
 "#;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE tasks ADD COLUMN test_plan TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN test_state TEXT;
+"#;
 
 const SCHEMA_V2: &str = r#"
 ALTER TABLE tasks ADD COLUMN session_id TEXT;
@@ -162,6 +167,10 @@ pub struct Task {
     pub agent: Option<String>,
     pub agent_state: Option<String>,
     pub agent_cwd: Option<String>,
+    /// Recommended testing steps, written by the agent before review, editable by the human.
+    pub test_plan: String,
+    /// queued | running | pass | fail | blocked | stopped
+    pub test_state: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -237,6 +246,16 @@ pub struct TriggerRun {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub exit_code: Option<i64>,
+}
+
+pub struct OpenRun {
+    pub id: i64,
+    pub task: i64,
+    pub pid: Option<i64>,
+    pub out: Option<String>,
+    pub log: Option<String>,
+    /// start | resume | test
+    pub kind: String,
 }
 
 #[derive(Default, Clone)]
@@ -386,12 +405,14 @@ fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
         agent: r.get(15)?,
         agent_state: r.get(16)?,
         agent_cwd: r.get(17)?,
+        test_plan: r.get(18)?,
+        test_state: r.get(19)?,
     })
 }
 
 const TASK_SELECT: &str = "SELECT t.id, p.name, e.key, t.title, t.body, t.status, t.priority, t.tags, \
   t.claimed_by, t.claimed_at, t.created_by, t.created_at, t.updated_at, t.closed_at, \
-  t.session_id, t.agent, t.agent_state, t.agent_cwd \
+  t.session_id, t.agent, t.agent_state, t.agent_cwd, t.test_plan, t.test_state \
   FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN epics e ON e.id = t.epic_id";
 
 const STATUS_RANK: &str = "CASE t.status WHEN 'doing' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
@@ -442,6 +463,9 @@ impl Db {
             }
             if v < 2 {
                 self.conn.execute_batch(SCHEMA_V2)?;
+            }
+            if v < 3 {
+                self.conn.execute_batch(SCHEMA_V3)?;
             }
             self.conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             Ok(())
@@ -1108,11 +1132,13 @@ impl Db {
         Ok(self.conn.query_row("SELECT COALESCE(MAX(id),0) FROM comments WHERE task_id=?1", [id], |r| r.get(0))?)
     }
 
-    /// Comments the agent hasn't been sent yet (never its own).
+    /// Comments the agent hasn't been sent yet. Never its own, and never from bots (testers,
+    /// review triggers, git): only the human, or a session acting for them, wakes an agent.
     pub fn unseen_comments(&self, id: i64) -> Result<Vec<Comment>> {
         let mut st = self.conn.prepare(
             "SELECT c.id, c.author, c.body, c.created_at FROM comments c JOIN tasks t ON t.id = c.task_id \
-             WHERE c.task_id=?1 AND c.id > t.agent_seen AND c.author != COALESCE(t.agent,'') ORDER BY c.id",
+             WHERE c.task_id=?1 AND c.id > t.agent_seen AND c.author != COALESCE(t.agent,'') \
+             AND c.author NOT LIKE 'tester-%' AND c.author NOT LIKE '%-bot' AND c.author NOT LIKE 'git:%' ORDER BY c.id",
         )?;
         let rows = st.query_map([id], |r| Ok(Comment { id: r.get(0)?, author: r.get(1)?, body: r.get(2)?, created_at: r.get(3)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1152,10 +1178,33 @@ impl Db {
         Ok(())
     }
 
-    /// Unfinished runs: (run id, task id, pid, out path, log path)
-    pub fn open_agent_runs(&self) -> Result<Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)>> {
-        let mut st = self.conn.prepare("SELECT id, task_id, pid, out_path, log_path FROM agent_runs WHERE finished_at IS NULL")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    /// Unfinished agent/test runs.
+    pub fn open_agent_runs(&self) -> Result<Vec<OpenRun>> {
+        let mut st = self.conn.prepare("SELECT id, task_id, pid, out_path, log_path, kind FROM agent_runs WHERE finished_at IS NULL")?;
+        let rows = st.query_map([], |r| Ok(OpenRun { id: r.get(0)?, task: r.get(1)?, pid: r.get(2)?, out: r.get(3)?, log: r.get(4)?, kind: r.get(5)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_test_plan(&self, id: i64, plan: &str, actor: &str) -> Result<()> {
+        self.get_task(id)?;
+        self.conn.execute(&format!("UPDATE tasks SET test_plan=?2, updated_at={NOW} WHERE id=?1"), params![id, plan])?;
+        self.log(Some(id), actor, "testplan", if plan.trim().is_empty() { "cleared" } else { "updated" }, None)?;
+        Ok(())
+    }
+
+    pub fn set_test_state(&self, id: i64, state: Option<&str>) -> Result<()> {
+        self.conn.execute(&format!("UPDATE tasks SET test_state=?2, updated_at={NOW} WHERE id=?1"), params![id, state])?;
+        Ok(())
+    }
+
+    /// Atomically claim a queued test run (only one watcher wins).
+    pub fn begin_test_run(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE tasks SET test_state='running' WHERE id=?1 AND test_state='queued'", [id])? == 1)
+    }
+
+    pub fn tasks_with_test_state(&self, state: &str) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!("{TASK_SELECT} WHERE t.test_state = ?1 ORDER BY t.id"))?;
+        let rows = st.query_map([state], task_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

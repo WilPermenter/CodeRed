@@ -74,6 +74,21 @@ comments the agent hasn't seen: never the whole thread, never its own replies. A
 one run. The watcher starts itself in the background when needed (log: `~/.codered/watch.log`).
 Agent permissions come from `cr agents --flags "..."`. The default is `--permission-mode acceptEdits` with Read/Edit/Write/Grep/Glob/Bash.
 
+## Test plans and testing agents
+
+Before an agent moves a ticket to Review it must write a test plan (`cr testplan 12 -`). `cr review` refuses agents
+without one. The plan lists unit tests to run or add, Playwright UI scenarios (steps → expected result), and manual
+checks. It shows up in the ticket view.
+
+You review it, then decide whether it's worth running:
+- `T` edits the plan (big text box, Ctrl+E for your editor).
+- `t` shows the plan one last time. Enter starts a fresh testing agent that carries it out: it runs unit tests,
+  drives Playwright using the repo's own config, and adds missing tests if the plan asks. It never changes app code or pushes.
+- The verdict lands on the card (🧪✓ / 🧪✗ / 🧪? blocked) with a report comment: each plan item, the evidence, and paths to traces.
+
+Bot comments (testers, review triggers, git) never wake a dev agent. To send failures back, comment yourself, e.g. "fix the test failures above".
+CLI: `cr testplan 12`, `cr test 12 [-m "only the login flow"]`.
+
 ## Review and pushing
 
 When an agent is done it moves the ticket to Review. On the board:

@@ -2,6 +2,7 @@
 //! headless Claude Code agent) when a ticket enters a status.
 
 use crate::agent;
+use crate::tester;
 use crate::db::{Db, Task, Trigger};
 use anyhow::Result;
 use std::io::Write;
@@ -42,6 +43,7 @@ struct AgentRun {
     handle: Handle,
     out: Option<String>,
     log: Option<String>,
+    kind: String,
 }
 
 struct Running {
@@ -102,10 +104,11 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
     let mut running: Vec<Running> = vec![];
     let mut agents: Vec<AgentRun> = vec![];
     // Agent runs from a previous watcher: adopt live ones, settle finished ones.
-    for (run, task, pid, out, log) in db.open_agent_runs()? {
-        match pid.filter(|p| pid_alive(*p)) {
-            Some(p) => agents.push(AgentRun { run, task, handle: Handle::Pid(p), out, log }),
-            None => agent::finish_run(db, run, task, None, out.as_deref(), log.as_deref())?,
+    for r in db.open_agent_runs()? {
+        match r.pid.filter(|p| pid_alive(*p)) {
+            Some(p) => agents.push(AgentRun { run: r.id, task: r.task, handle: Handle::Pid(p), out: r.out, log: r.log, kind: r.kind }),
+            None if r.kind == "test" => tester::finish(db, r.id, r.task, None, r.out.as_deref(), r.log.as_deref())?,
+            None => agent::finish_run(db, r.id, r.task, None, r.out.as_deref(), r.log.as_deref())?,
         }
     }
     let human = std::env::var("USER").unwrap_or_default();
@@ -152,9 +155,13 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
             };
             if let Some(code) = done {
                 let a = agents.remove(i);
-                agent::finish_run(db, a.run, a.task, code, a.out.as_deref(), a.log.as_deref())?;
+                if a.kind == "test" {
+                    tester::finish(db, a.run, a.task, code, a.out.as_deref(), a.log.as_deref())?;
+                } else {
+                    agent::finish_run(db, a.run, a.task, code, a.out.as_deref(), a.log.as_deref())?;
+                }
                 if !quiet {
-                    eprintln!("✓ agent-{} run finished (exit {:?})", a.task, code);
+                    eprintln!("✓ {} on CR-{} finished (exit {:?})", if a.kind == "test" { "test agent" } else { "agent" }, a.task, code);
                 }
             } else {
                 i += 1;
@@ -192,12 +199,35 @@ pub fn run(db: &Db, max_parallel: usize, quiet: bool) -> Result<()> {
                     if !quiet {
                         eprintln!("▶ agent-{} {} (pid {})", t.id, if first { "started" } else { "resumed" }, sp.child.id());
                     }
-                    let (out, log) = db.open_agent_runs()?.into_iter().find(|r| r.0 == sp.run).map(|r| (r.3, r.4)).unwrap_or_default();
-                    agents.push(AgentRun { run: sp.run, task: sp.task, handle: Handle::Child(sp.child), out, log });
+                    let (out, log) = db.open_agent_runs()?.into_iter().find(|r| r.id == sp.run).map(|r| (r.out, r.log)).unwrap_or_default();
+                    agents.push(AgentRun { run: sp.run, task: sp.task, handle: Handle::Child(sp.child), out, log, kind: "agent".into() });
                 }
                 Err(e) => {
                     db.set_agent_state(t.id, Some("needs_you"))?;
                     db.add_comment(t.id, &t.agent.clone().unwrap_or_else(|| agent::agent_name(t.id)), &format!("⚠ couldn't start: {e:#}"))?;
+                }
+            }
+        }
+
+        // Testing agents the human kicked off.
+        for t in if paused { vec![] } else { db.tasks_with_test_state("queued")? } {
+            if running.len() + agents.len() >= max_parallel {
+                break;
+            }
+            if !db.begin_test_run(t.id)? {
+                continue;
+            }
+            match tester::spawn(db, &t) {
+                Ok(sp) => {
+                    if !quiet {
+                        eprintln!("🧪 test agent on CR-{} (pid {})", t.id, sp.child.id());
+                    }
+                    let (out, log) = db.open_agent_runs()?.into_iter().find(|r| r.id == sp.run).map(|r| (r.out, r.log)).unwrap_or_default();
+                    agents.push(AgentRun { run: sp.run, task: sp.task, handle: Handle::Child(sp.child), out, log, kind: "test".into() });
+                }
+                Err(e) => {
+                    db.set_test_state(t.id, Some("blocked"))?;
+                    db.add_comment(t.id, &tester::tester_name(t.id), &format!("🧪 BLOCKED: couldn't start the test agent: {e:#}"))?;
                 }
             }
         }

@@ -6,6 +6,7 @@ mod git;
 mod refs;
 mod ship;
 mod usage;
+mod tester;
 mod tui;
 mod watch;
 
@@ -143,7 +144,11 @@ enum Cmd {
         untag: Vec<String>,
     },
     /// Comment on a ticket (text, or "-" / nothing to read stdin)
-    Comment { id: String, text: Vec<String> },
+    Comment {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
     /// Claim without changing status
     Claim {
         id: String,
@@ -259,9 +264,30 @@ enum Cmd {
         stop: bool,
     },
     /// (agents) Ask the human a short question on the ticket, then end your run
-    Ask { id: String, text: Vec<String> },
+    Ask {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
     /// (agents) Ask the human to open an interactive chat, then end your run
-    ChatRequest { id: String, text: Vec<String> },
+    ChatRequest {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// Show or set a ticket's test plan (text, or "-" for stdin)
+    Testplan {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// Start a testing agent on a ticket's test plan (after you've reviewed it)
+    Test {
+        id: String,
+        /// Extra instructions for the tester
+        #[arg(short, long)]
+        message: Option<String>,
+    },
     /// Show a ticket's changes (worktree branch, or commits mentioning it) in your pager
     Diff { id: String },
     /// Approve: mark done, merge the agent's worktree branch if any, wrap up the agent
@@ -581,7 +607,32 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         }
         Cmd::Done { ids, message } => move_many(ctx, &ids, "done", message.as_deref())?,
         Cmd::Drop { ids, message } => move_many(ctx, &ids, "dropped", message.as_deref())?,
-        Cmd::Review { id, message } => move_many(ctx, &[id], "review", message.as_deref())?,
+        Cmd::Review { id, message } => {
+            let t = db.get_task(parse_id(&id)?)?;
+            let is_agent = me.starts_with("agent-") || me.starts_with("claude-");
+            if is_agent && t.test_plan.trim().is_empty() {
+                bail!("write a test plan first: `cr testplan {} -` with the steps on stdin (unit tests, Playwright UI scenarios, manual checks). Then run `cr review {}` again", t.id, t.id);
+            }
+            move_many(ctx, &[id], "review", message.as_deref())?
+        }
+        Cmd::Testplan { id, text } => {
+            let id = parse_id(&id)?;
+            if text.is_empty() {
+                let t = db.get_task(id)?;
+                ctx.print(&serde_json::json!({"task": id, "test_plan": t.test_plan, "test_state": t.test_state}), || {
+                    if t.test_plan.trim().is_empty() { format!("CR-{id} has no test plan") } else { t.test_plan.clone() }
+                });
+            } else {
+                let plan = if text.len() == 1 && text[0] == "-" { read_stdin()? } else { text.join(" ") };
+                db.set_test_plan(id, plan.trim(), me)?;
+                println!("test plan saved on CR-{id}");
+            }
+        }
+        Cmd::Test { id, message } => {
+            let id = parse_id(&id)?;
+            tester::queue(db, id, message.as_deref(), me)?;
+            println!("🧪 tester-{id} queued; its report lands on CR-{id} as a comment");
+        }
         Cmd::Block { id, message } => move_many(ctx, &[id], "blocked", Some(&format!("Blocked: {message}")))?,
         Cmd::Start { id, force } => {
             let t = db.start(parse_id(&id)?, me, force)?;
@@ -1162,6 +1213,7 @@ All my work is tracked in **Code Red**, a local ticket system driven by the `cr`
 - Working on a ticket: `cr start <id>` first. When the code is ready for review, `cr review <id> -m "what changed"`. When it's done, `cr done <id> -m "summary"`. Put `CR-<id>` in commit messages.
 - Leave decisions, findings and dead ends as `cr comment <id> "..."`. Future agents read those.
 - Before fixing a bug, `cr search "<words>"` to find related past tickets, then comment on the old ticket.
+- Before `cr review <id>`, write a test plan: `cr testplan <id> -` (unit tests, Playwright UI steps + expected results, manual checks).
 - "Hand CR-12 to an agent" → `cr assign 12` (add `-w` for its own git worktree, `-m "..."` for instructions). It runs detached; comments steer it, `cr chat 12` opens its session live.
 - Never `git push` unless the human explicitly asks: they review and push in batches (CI pipelines).
 - Never work a ticket someone else has claimed. Don't mark tickets done unless the work is actually finished.

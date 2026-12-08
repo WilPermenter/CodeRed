@@ -107,6 +107,14 @@ fn card<'a>(t: &Task, w: usize, me: &str, show_project: bool) -> ListItem<'a> {
     if t.tags.iter().any(|x| x == "manual") {
         head.push(Span::styled(" ✋", Style::new().fg(Color::Rgb(229, 192, 123))));
     }
+    match t.test_state.as_deref() {
+        Some("pass") => head.push(Span::styled(" 🧪✓", Style::new().fg(Color::Rgb(152, 195, 121)).bold())),
+        Some("fail") => head.push(Span::styled(" 🧪✗", Style::new().fg(RED).bold())),
+        Some("blocked") => head.push(Span::styled(" 🧪?", Style::new().fg(Color::Rgb(229, 192, 123)).bold())),
+        Some("queued") | Some("running") => head.push(Span::styled(" 🧪…", Style::new().fg(Color::Rgb(86, 182, 194)))),
+        _ if !t.test_plan.trim().is_empty() && t.status == "review" => head.push(Span::styled(" 📋", Style::new().fg(DIM))),
+        _ => {}
+    }
     lines.push(Line::from(head));
     let title_style = if t.status == "done" { Style::new().fg(DIM) } else { Style::new() };
     for l in wrap(&t.title, w, 3) {
@@ -144,6 +152,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Help => draw_help(f, area),
         Mode::Input(kind) => draw_input(f, app, kind, area),
         Mode::Files => draw_files(f, app, area),
+        Mode::ConfirmTest => draw_confirm_test(f, app, area),
         Mode::Board => {}
     }
 }
@@ -361,6 +370,24 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(vec![Span::styled(format!("  {} ", l.kind), Style::new().fg(DIM)), Span::styled(r, Style::new().fg(Color::Rgb(229, 192, 123))), Span::raw(format!(" {}", l.note))]));
         }
     }
+    if !t.test_plan.trim().is_empty() || t.status == "review" {
+        lines.push(Line::raw(""));
+        let state = match t.test_state.as_deref() {
+            Some("pass") => Span::styled("  🧪 PASSED", Style::new().fg(Color::Rgb(152, 195, 121)).bold()),
+            Some("fail") => Span::styled("  🧪 FAILED", Style::new().fg(RED).bold()),
+            Some("blocked") => Span::styled("  🧪 BLOCKED", Style::new().fg(Color::Rgb(229, 192, 123)).bold()),
+            Some("queued") | Some("running") => Span::styled("  🧪 testing…", Style::new().fg(Color::Rgb(86, 182, 194))),
+            Some("stopped") => Span::styled("  🧪 stopped", Style::new().fg(DIM)),
+            _ => Span::raw(""),
+        };
+        lines.push(Line::from(vec![Span::styled("TEST PLAN  (T edit · t run testing agent)", Style::new().fg(DIM).bold()), state]));
+        if t.test_plan.trim().is_empty() {
+            lines.push(Line::styled("  (none yet)", Style::new().fg(DIM).italic()));
+        }
+        for l in t.test_plan.lines() {
+            lines.push(Line::styled(format!("  {l}"), Style::new().fg(Color::Rgb(86, 182, 194))));
+        }
+    }
     if !app.files.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::styled("FILES  (1-9 opens in your editor, f for the list)", Style::new().fg(DIM).bold()));
@@ -387,7 +414,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(status_color(&t.status)))
         .title(Span::styled(" ticket ", Style::new().bold()))
-        .title_bottom(Line::styled(" y approve · D diff · c comment · 1-9 open file · o chat · A agent · K stop · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
+        .title_bottom(Line::styled(" y approve · D diff · t test · T plan · c comment · 1-9 open file · o chat · A agent · K stop · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), r);
 }
@@ -403,6 +430,7 @@ fn draw_input(f: &mut Frame, app: &mut App, kind: InputKind, area: Rect) {
         }
         InputKind::Block => format!(" why is CR-{} blocked? ", app.selected().map(|t| t.id).unwrap_or(0)),
         InputKind::Filter => " filter (esc clears) ".into(),
+        InputKind::TestPlan => format!(" test plan for CR-{} (unit tests · Playwright steps → expected · manual checks) ", app.selected().map(|t| t.id).unwrap_or(0)),
     };
     let hint = if multi { " Ctrl+S send · Enter new line · Ctrl+E edit in $EDITOR · Esc keep draft " } else { " Enter ok · Esc cancel " };
     let w = (area.width * 7 / 10).max(50).min(area.width);
@@ -429,6 +457,28 @@ fn draw_input(f: &mut Frame, app: &mut App, kind: InputKind, area: Rect) {
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(visible).block(block), r);
     f.set_cursor_position((r.x + 1 + col as u16, r.y + 1 + (row - app.tb.scroll) as u16));
+}
+
+fn draw_confirm_test(f: &mut Frame, app: &App, area: Rect) {
+    let Some(t) = app.selected() else { return };
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![Span::styled(format!("CR-{} ", t.id), Style::new().fg(RED).bold()), Span::styled(t.title.clone(), Style::new().bold())]),
+        Line::styled("A fresh testing agent will carry out this plan: run unit tests, drive Playwright for UI steps,", Style::new().fg(DIM)),
+        Line::styled("add missing tests if the plan asks. It won't change app code or push.", Style::new().fg(DIM)),
+        Line::raw(""),
+    ];
+    for l in t.test_plan.lines() {
+        lines.push(Line::raw(l.to_string()));
+    }
+    let h = (lines.len() as u16 + 3).clamp(10, area.height.saturating_sub(4));
+    let r = popup(area, (area.width * 7 / 10).max(60), h);
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(Color::Rgb(86, 182, 194)))
+        .title(Span::styled(" 🧪 start testing agent? ", Style::new().bold()))
+        .title_bottom(Line::styled(" Enter start · T edit plan · Esc cancel ", Style::new().fg(DIM)));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), r);
 }
 
 fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
@@ -478,6 +528,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("o / O", "open the agent's session live, like /resume (O interrupts it)"),
         ("K", "stop this agent now (paused; A resumes)"),
         ("Review", ""),
+        ("T", "edit the ticket's test plan"),
+        ("t", "review the plan, then start a testing agent (unit + Playwright)"),
         ("D", "diff: the ticket's commits, or its worktree branch"),
         ("y", "approve: done + merge worktree branch + wrap up agent"),
         ("P P", "push this project now (one push for everything approved)"),

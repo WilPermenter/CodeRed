@@ -25,7 +25,7 @@ How to communicate:
 - Needs a real conversation (design decision, unclear scope, more than a couple of sentences): `cr chat-request {id} \"topic\"`, then end your run. The human will open this session interactively.
 - When resumed, the new comments are in the message itself. Don't re-read the ticket unless you need something else from it.
 
-Work rules: commit with \"CR-{id}\" in the message. Never `git push`: the human reviews and pushes in batches. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished run `cr review {id}` (or `cr done {id}` if trivial).";
+Work rules: commit with \"CR-{id}\" in the message. Never `git push`: the human reviews and pushes in batches. Stay in scope (other findings → `cr add \"...\" ~inbox`). When finished, write a test plan with `cr testplan {id} -` (text on stdin): which unit tests to run or add, Playwright UI scenarios if the change touches the web UI (steps + expected result), and anything that needs a human eye. Keep it proportionate to the change. Then run `cr review {id}` (or `cr done {id}` if trivial).";
 
 pub fn agent_name(id: i64) -> String {
     format!("agent-{id}")
@@ -282,6 +282,13 @@ pub fn stop_all(db: &Db, me: &str) -> Result<usize> {
     for t in db.agent_tasks()? {
         if t.agent_state.as_deref() == Some("running") {
             stop(db, t.id, me)?;
+            n += 1;
+        }
+    }
+    for r in db.open_agent_runs()?.into_iter().filter(|r| r.kind == "test") {
+        db.set_test_state(r.task, Some("stopped"))?;
+        if let Some(pid) = r.pid {
+            kill_group(pid);
             n += 1;
         }
     }
