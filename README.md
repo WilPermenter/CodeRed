@@ -1,4 +1,5 @@
 # ▲ Code Red
+<img width="1080" height="786" alt="image" src="https://github.com/user-attachments/assets/5d61043e-38a4-4bfa-a520-3f03124e40be" />
 
 A local ticket system for one human and many AI agents. A single `cr` binary does everything:
 a fast CLI for agents, a live kanban board for you, and triggers that start agents when tickets move.
