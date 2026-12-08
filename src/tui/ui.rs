@@ -1,0 +1,367 @@
+use super::{App, InputKind, Mode, COLS};
+use crate::db::{actor_label, claim_alive, Task};
+use crate::fmt::ago;
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::Frame;
+use std::time::Duration;
+
+const RED: Color = Color::Rgb(230, 57, 70);
+const DIM: Color = Color::Rgb(110, 110, 120);
+const SEL_BG: Color = Color::Rgb(58, 28, 34);
+
+pub fn status_color(s: &str) -> Color {
+    match s {
+        "inbox" => Color::Rgb(199, 146, 234),
+        "todo" => Color::Rgb(97, 175, 239),
+        "doing" => Color::Rgb(229, 192, 123),
+        "blocked" => RED,
+        "review" => Color::Rgb(86, 182, 194),
+        "done" => Color::Rgb(152, 195, 121),
+        _ => DIM,
+    }
+}
+
+fn prio_span(p: i64) -> Span<'static> {
+    match p {
+        0 => Span::styled(" P0 ", Style::new().bg(RED).fg(Color::White).bold()),
+        1 => Span::styled("P1", Style::new().fg(Color::Rgb(255, 140, 90)).bold()),
+        2 => Span::styled("P2", Style::new().fg(DIM)),
+        _ => Span::styled("P3", Style::new().fg(Color::Rgb(70, 70, 80))),
+    }
+}
+
+fn epic_color(key: &str) -> Color {
+    const PAL: [Color; 8] = [
+        Color::Rgb(198, 120, 221),
+        Color::Rgb(86, 182, 194),
+        Color::Rgb(97, 175, 239),
+        Color::Rgb(152, 195, 121),
+        Color::Rgb(229, 192, 123),
+        Color::Rgb(224, 108, 117),
+        Color::Rgb(209, 154, 102),
+        Color::Rgb(171, 178, 191),
+    ];
+    let h = key.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    PAL[h as usize % PAL.len()]
+}
+
+fn wrap(s: &str, w: usize, max_lines: usize) -> Vec<String> {
+    let w = w.max(4);
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let mut word: String = word.to_string();
+        while word.chars().count() > w {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            let head: String = word.chars().take(w).collect();
+            word = word.chars().skip(w).collect();
+            out.push(head);
+        }
+        if cur.is_empty() {
+            cur = word;
+        } else if cur.chars().count() + 1 + word.chars().count() <= w {
+            cur.push(' ');
+            cur.push_str(&word);
+        } else {
+            out.push(std::mem::replace(&mut cur, word));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.len() > max_lines {
+        out.truncate(max_lines);
+        let last = out.last_mut().unwrap();
+        let keep: String = last.chars().take(w.saturating_sub(1)).collect();
+        *last = format!("{keep}…");
+    }
+    out
+}
+
+fn card<'a>(t: &Task, w: usize, me: &str, show_project: bool) -> ListItem<'a> {
+    let mut lines: Vec<Line> = vec![];
+    let mut head = vec![Span::styled(format!("CR-{}", t.id), Style::new().bold().fg(Color::White)), Span::raw(" "), prio_span(t.priority)];
+    if let Some(c) = &t.claimed_by {
+        let label = actor_label(c, me);
+        let alive = claim_alive(c);
+        let (icon, color) = if label == "you" { ("●", Color::Rgb(152, 195, 121)) } else if alive { ("🤖", Color::Rgb(86, 182, 194)) } else { ("💤", DIM) };
+        let who = if label == "agent" { String::new() } else { format!("{label} ") };
+        head.push(Span::styled(format!(" {icon} {who}{}", t.claimed_at.as_deref().map(ago).unwrap_or_default()), Style::new().fg(color)));
+    }
+    if t.tags.iter().any(|x| x == "manual") {
+        head.push(Span::styled(" ✋", Style::new().fg(Color::Rgb(229, 192, 123))));
+    }
+    lines.push(Line::from(head));
+    let title_style = if t.status == "done" { Style::new().fg(DIM) } else { Style::new() };
+    for l in wrap(&t.title, w, 3) {
+        lines.push(Line::styled(l, title_style));
+    }
+    let mut meta: Vec<Span> = vec![];
+    if show_project {
+        meta.push(Span::styled(format!("{} ", t.project), Style::new().fg(DIM).italic()));
+    }
+    if let Some(e) = &t.epic {
+        meta.push(Span::styled(format!("◆ {e} "), Style::new().fg(epic_color(e))));
+    }
+    for tag in t.tags.iter().filter(|x| *x != "manual") {
+        meta.push(Span::styled(format!("#{tag} "), Style::new().fg(DIM)));
+    }
+    if !meta.is_empty() {
+        lines.push(Line::from(meta));
+    }
+    lines.push(Line::raw(""));
+    ListItem::new(Text::from(lines))
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let activity_h = if app.show_activity { 8 } else { 0 };
+    let [header, board, activity, footer] = Layout::vertical([Constraint::Length(2), Constraint::Min(6), Constraint::Length(activity_h), Constraint::Length(1)]).areas(area);
+    draw_header(f, app, header);
+    draw_board(f, app, board);
+    if app.show_activity {
+        draw_activity(f, app, activity);
+    }
+    draw_footer(f, app, footer);
+    match app.mode {
+        Mode::Detail => draw_detail(f, app, area),
+        Mode::Help => draw_help(f, area),
+        Mode::Input(kind) => draw_input(f, app, kind, area),
+        Mode::Board => {}
+    }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let open = app.tasks.iter().filter(|t| t.status != "done").count();
+    let doing = app.tasks.iter().filter(|t| t.status == "doing").count();
+    let mut agents: Vec<&str> = app
+        .tasks
+        .iter()
+        .filter_map(|t| t.claimed_by.as_deref())
+        .filter(|c| *c != app.me && claim_alive(c))
+        .collect();
+    agents.sort();
+    agents.dedup();
+    let left = Line::from(vec![
+        Span::styled(" ▲ CODE RED ", Style::new().bg(RED).fg(Color::White).bold()),
+        Span::raw("  "),
+        Span::styled("project ", Style::new().fg(DIM)),
+        Span::styled(app.project.clone().unwrap_or_else(|| "all".into()), Style::new().bold()),
+        Span::styled(" (p)", Style::new().fg(DIM)),
+        Span::styled("   epic ", Style::new().fg(DIM)),
+        Span::styled(app.epic.clone().unwrap_or_else(|| "all".into()), Style::new().bold().fg(app.epic.as_deref().map(epic_color).unwrap_or(Color::White))),
+        Span::styled(" (e)", Style::new().fg(DIM)),
+        if app.filter.is_empty() { Span::raw("") } else { Span::styled(format!("   filter “{}”", app.filter), Style::new().fg(Color::Rgb(229, 192, 123))) },
+    ]);
+    let right = Line::from(vec![
+        Span::styled(format!("{open} open · {doing} doing · "), Style::new().fg(DIM)),
+        Span::styled(format!("🤖 {} active", agents.len()), Style::new().fg(Color::Rgb(86, 182, 194))),
+        Span::styled(" · ", Style::new().fg(DIM)),
+        if app.watcher { Span::styled("⚡ triggers on ", Style::new().fg(Color::Rgb(229, 192, 123))) } else { Span::styled("⚡ triggers off ", Style::new().fg(DIM)) },
+    ]);
+    let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(right.width() as u16)]).areas(Rect { height: 1, ..area });
+    f.render_widget(Paragraph::new(left), l);
+    f.render_widget(Paragraph::new(right), r);
+}
+
+fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
+    let areas = Layout::horizontal([Constraint::Ratio(1, 6); 6]).spacing(0).split(area);
+    let show_project = app.project.is_none();
+    for (c, status) in COLS.iter().enumerate() {
+        let focused = c == app.col;
+        let color = status_color(status);
+        let count = app.cols[c].len();
+        let title = Line::from(vec![
+            Span::styled(" ● ", Style::new().fg(color)),
+            Span::styled(status.to_uppercase(), Style::new().fg(if focused { color } else { Color::Gray }).bold()),
+            Span::styled(format!(" {count} "), Style::new().fg(DIM)),
+        ]);
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(if focused { BorderType::Thick } else { BorderType::Rounded })
+            .border_style(Style::new().fg(if focused { color } else { Color::Rgb(60, 60, 68) }))
+            .title(title);
+        let inner_w = areas[c].width.saturating_sub(4) as usize;
+        let items: Vec<ListItem> = app.cols[c].iter().map(|&i| card(&app.tasks[i], inner_w, &app.me, show_project)).collect();
+        if items.is_empty() {
+            let hint = if *status == "inbox" { "agents drop ideas here" } else { "" };
+            f.render_widget(Paragraph::new(Line::styled(hint, Style::new().fg(Color::Rgb(70, 70, 80)).italic())).block(block).alignment(Alignment::Center), areas[c]);
+            continue;
+        }
+        let hl = if focused { Style::new().bg(SEL_BG) } else { Style::new() };
+        let list = List::new(items).block(block).highlight_style(hl).highlight_symbol(if focused { "▌" } else { " " }).repeat_highlight_symbol(true);
+        f.render_stateful_widget(list, areas[c], &mut app.states[c]);
+    }
+}
+
+fn draw_activity(f: &mut Frame, app: &App, area: Rect) {
+    let rows = area.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = app
+        .events
+        .iter()
+        .take(rows)
+        .map(|e| {
+            let who = actor_label(&e.actor, &app.me);
+            let (kc, detail) = match e.kind.as_str() {
+                "status" => (e.new_status.as_deref().map(status_color).unwrap_or(DIM), e.detail.clone()),
+                "create" => (Color::Rgb(199, 146, 234), "created".into()),
+                "comment" => (Color::Gray, format!("💬 {}", e.detail)),
+                "trigger" => (Color::Rgb(229, 192, 123), format!("⚡ {}", e.detail)),
+                "claim" => (Color::Rgb(86, 182, 194), format!("claimed {}", e.detail)),
+                _ => (DIM, format!("{} {}", e.kind, e.detail)),
+            };
+            Line::from(vec![
+                Span::styled(format!("{:>4} ", ago(&e.created_at)), Style::new().fg(DIM)),
+                Span::styled(format!("{:<12}", who), Style::new().fg(if who == "you" { Color::Rgb(152, 195, 121) } else { Color::Rgb(86, 182, 194) })),
+                Span::styled(e.task_id.map(|i| format!("CR-{i:<5}")).unwrap_or_default(), Style::new().bold()),
+                Span::styled(format!("{detail:<28} "), Style::new().fg(kc)),
+                Span::styled(e.title.clone().unwrap_or_default(), Style::new().fg(DIM)),
+            ])
+        })
+        .collect();
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Rgb(60, 60, 68))).title(Span::styled(" activity (v) ", Style::new().fg(DIM)));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    if let Some((msg, at, is_err)) = &app.flash {
+        if at.elapsed() < Duration::from_secs(4) {
+            let st = if *is_err { Style::new().fg(Color::White).bg(RED) } else { Style::new().fg(Color::Rgb(152, 195, 121)) };
+            f.render_widget(Paragraph::new(Span::styled(format!(" {msg} "), st)), area);
+            return;
+        }
+    }
+    let keys: &[(&str, &str)] = match app.mode {
+        Mode::Detail => &[("j/k", "scroll"), ("c", "comment"), ("s", "start"), ("d", "done"), ("H/L", "move"), ("esc", "close")],
+        _ => &[("←→/hl", "column"), ("↑↓/jk", "card"), ("H/L", "move"), ("⏎", "open"), ("a", "add"), ("s", "start"), ("d", "done"), ("c", "comment"), ("/", "filter"), ("p/e", "project/epic"), ("?", "help"), ("q", "quit")],
+    };
+    let mut spans = vec![];
+    for (k, d) in keys {
+        spans.push(Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(Color::Rgb(90, 90, 100))));
+        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn popup(area: Rect, w: u16, h: u16) -> Rect {
+    let [v] = Layout::vertical([Constraint::Length(h.min(area.height))]).flex(Flex::Center).areas(area);
+    let [r] = Layout::horizontal([Constraint::Length(w.min(area.width))]).flex(Flex::Center).areas(v);
+    r
+}
+
+fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
+    let Some((id, comments, links)) = &app.detail else { return };
+    let Some(t) = app.tasks.iter().find(|t| t.id == *id).cloned().or_else(|| app.db.get_task(*id).ok()) else { return };
+    let r = popup(area, (area.width * 3 / 4).max(60), area.height.saturating_sub(4));
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![Span::styled(format!("CR-{} ", t.id), Style::new().fg(RED).bold()), Span::styled(t.title.clone(), Style::new().bold())]),
+        Line::from(vec![
+            Span::styled(format!("{} ", t.status.to_uppercase()), Style::new().fg(status_color(&t.status)).bold()),
+            prio_span(t.priority),
+            Span::styled(format!("  {}", t.project), Style::new().fg(DIM)),
+            t.epic.as_ref().map(|e| Span::styled(format!("  ◆ {e}"), Style::new().fg(epic_color(e)))).unwrap_or_default(),
+            Span::styled(t.tags.iter().map(|x| format!("  #{x}")).collect::<String>(), Style::new().fg(DIM)),
+        ]),
+        Line::styled(
+            format!(
+                "created {} ago by {} · updated {} ago{}",
+                ago(&t.created_at),
+                t.created_by.as_deref().map(|c| actor_label(c, &app.me)).unwrap_or_default(),
+                ago(&t.updated_at),
+                t.claimed_by.as_deref().map(|c| format!(" · claimed by {} ({})", actor_label(c, &app.me), c)).unwrap_or_default()
+            ),
+            Style::new().fg(DIM),
+        ),
+        Line::raw(""),
+    ];
+    if t.body.trim().is_empty() {
+        lines.push(Line::styled("(no description)", Style::new().fg(DIM).italic()));
+    } else {
+        for l in t.body.lines() {
+            lines.push(Line::raw(l.to_string()));
+        }
+    }
+    if !links.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("LINKS", Style::new().fg(DIM).bold()));
+        for l in links {
+            let r: String = l.reference.chars().take(10).collect();
+            lines.push(Line::from(vec![Span::styled(format!("  {} ", l.kind), Style::new().fg(DIM)), Span::styled(r, Style::new().fg(Color::Rgb(229, 192, 123))), Span::raw(format!(" {}", l.note))]));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("COMMENTS ({})", comments.len()), Style::new().fg(DIM).bold()));
+    for c in comments {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {} ", actor_label(&c.author, &app.me)), Style::new().fg(Color::Rgb(86, 182, 194)).bold()),
+            Span::styled(format!("{} ago", ago(&c.created_at)), Style::new().fg(DIM)),
+        ]));
+        for l in c.body.lines() {
+            lines.push(Line::raw(format!("    {l}")));
+        }
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(status_color(&t.status)))
+        .title(Span::styled(" ticket ", Style::new().bold()))
+        .title_bottom(Line::styled(" c comment · s start · d done · H/L move · +/- priority · esc close ", Style::new().fg(DIM)));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), r);
+}
+
+fn draw_input(f: &mut Frame, app: &App, kind: InputKind, area: Rect) {
+    let title = match kind {
+        InputKind::Add => format!(" new ticket → {} in {}   ([p1] #tag @epic) ", COLS[app.col].to_uppercase(), app.target_project().unwrap_or_else(|| "?".into())),
+        InputKind::Comment => format!(" comment on CR-{} ", app.selected().map(|t| t.id).unwrap_or(0)),
+        InputKind::Block => format!(" why is CR-{} blocked? ", app.selected().map(|t| t.id).unwrap_or(0)),
+        InputKind::Filter => " filter (esc clears) ".into(),
+    };
+    let r = popup(area, (area.width * 2 / 3).max(50), 3);
+    let block = Block::bordered().border_type(BorderType::Thick).border_style(Style::new().fg(RED)).title(Span::styled(title, Style::new().bold()));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(Line::from(vec![Span::raw(app.input.clone()), Span::styled("█", Style::new().fg(RED).add_modifier(Modifier::SLOW_BLINK))])).block(block), r);
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let rows = [
+        ("Navigate", ""),
+        ("h j k l / arrows", "move between columns and cards"),
+        ("1-6", "jump to a column"),
+        ("g / G", "top / bottom of column"),
+        ("Enter / space", "open ticket"),
+        ("Tickets", ""),
+        ("a / n", "new ticket in this column (inline [p1] #tag @epic)"),
+        ("H / L  or  < / >", "move ticket left / right a column"),
+        ("s", "start: claim it yourself and move to doing"),
+        ("d / X", "done / dropped"),
+        ("b", "blocked (asks why)"),
+        ("c", "comment"),
+        ("+ / -", "raise / lower priority"),
+        ("m", "toggle #manual (agents and triggers leave it alone)"),
+        ("u", "release claim"),
+        ("View", ""),
+        ("p", "cycle project (all → each)"),
+        ("e", "cycle epic"),
+        ("/", "filter text   (esc clears filters)"),
+        ("v", "toggle activity feed"),
+        ("q", "quit"),
+    ];
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|(k, d)| {
+            if d.is_empty() {
+                Line::styled(format!(" {k}"), Style::new().fg(RED).bold())
+            } else {
+                Line::from(vec![Span::styled(format!("   {k:<20}"), Style::new().bold()), Span::styled(d.to_string(), Style::new().fg(Color::Gray))])
+            }
+        })
+        .collect();
+    let r = popup(area, 74, lines.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Thick).border_style(Style::new().fg(RED)).title(" ▲ CODE RED · keys ")), r);
+}
